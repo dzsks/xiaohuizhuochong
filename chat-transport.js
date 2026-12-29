@@ -23,8 +23,16 @@ export function apiBase(value) {
   return url.href.replace(/\/$/, '');
 }
 
-export function responseMessage(data) {
-  if (typeof data === 'string') return splitReasoning(data);
+// 表格数据可能本身包含 <think> 等字样。仅对 JSON 字符串值中的标签做等价转义，
+// 避免分离思考内容时悄悄改变修改单的新值。JSON.parse 会还原原文。
+function protectCellTags(text) {
+  return text.replace(/[:,\[]\s*"(?:[^"\\\r\n]|\\.)*"/g, token =>
+    token.replace(/<(?=\/?(?:think|thinking|analysis|reasoning)(?:\s|>))/gi, '\\u003c'));
+}
+
+export function responseMessage(data, { repair = false } = {}) {
+  const split = (text, extra) => splitReasoning(repair ? protectCellTags(text) : text, extra);
+  if (typeof data === 'string') return split(data);
   const message=data?.choices?.[0]?.message;
   const thoughts=[];
   const parts=value=>typeof value === 'string' ? value : Array.isArray(value) ? value.map(part=> {
@@ -42,7 +50,7 @@ export function responseMessage(data) {
   const content=parts(message?.content) || data?.choices?.[0]?.text || parts(data?.content)
     || parts(data?.candidates?.[0]?.content?.parts) || data?.results?.[0]?.text
     || output.filter(part=>part.type === 'message').map(part=>parts(part.content)).join('') || data?.response || '';
-  return splitReasoning(typeof content === 'string' ? content : '', thoughts.join('\n\n'));
+  return split(typeof content === 'string' ? content : '', thoughts.join('\n\n'));
 }
 export const responseText = data => responseMessage(data).content;
 
@@ -89,12 +97,21 @@ export async function requestModelList(host, context, config, { signal, apiKey =
   return models;
 }
 
-export async function requestChat(host, context, config, messages, { signal, apiKey = '', loadModule, includeReasoning = false, repair = false } = {}) {
+export async function requestChat(host, context, config, messages, { signal, apiKey = '', loadModule, includeReasoning = false, repair = false, beforeSend } = {}) {
   signal?.throwIfAborted();
   if (context.eriiPreviewMode === 'live' && config.mode !== 'custom')
     throw new Error('独立预览页无法读取酒馆当前 API，请在连接设置中选择“单独配置 API”。安装到酒馆后可使用当前连接。');
   const load = loadModule || (path => import(new URL(path, host.document.baseURI).href));
-  const fetchJSON = (url, body) => fetchHostJSON(host, context, url, body, signal);
+  // 原生参数生成器可能等待工具和连接加载。真正交给网络前再确认检修数据没有切换。
+  async function authorize() {
+    signal?.throwIfAborted();
+    if (repair && beforeSend && !await beforeSend()) throw new Error('检修来源或表格已变化，本次请求未发送。请重新检查。');
+    signal?.throwIfAborted();
+  }
+  const fetchJSON = async (url, body) => {
+    await authorize();
+    return fetchHostJSON(host, context, url, body, signal);
+  };
   // 酒馆原生请求构造器可能原地合并系统消息，只交给它本次的文字消息副本。
   messages = messages.map(message => ({ ...message }));
   let data;
@@ -122,6 +139,7 @@ export async function requestChat(host, context, config, messages, { signal, api
       data = await fetchJSON('/api/backends/chat-completions/generate', generate_data);
     } else if (typeof native.sendOpenAIRequest === 'function') {
       // 1.14 predates the exported parameter builder; native quiet request has its own signal.
+      await authorize();
       data = await native.sendOpenAIRequest('quiet', messages, signal);
     } else throw new Error('当前酒馆缺少聊天接口，可以使用单独配置 API。');
   } else if (context.mainApi === 'textgenerationwebui') {
@@ -132,10 +150,19 @@ export async function requestChat(host, context, config, messages, { signal, api
     data = await fetchJSON(core.getGenerateUrl(context.mainApi), { ...body, stream: false });
   } else throw new Error(`当前连接类型 ${context.mainApi} 暂不支持独立聊天，请使用聊天补全、文本补全或单独配置 API。`);
   signal?.throwIfAborted();
-  const result = responseMessage(data);
-  if (repair && (data?.choices?.[0]?.finish_reason === 'length' || data?.stop_reason === 'max_tokens'
-    || data?.candidates?.[0]?.finishReason === 'MAX_TOKENS' || result.content.length > 16000))
-    throw new Error('检修回复过长，未生成修改单。请缩小检修范围或调整回复长度后重试。');
+  const result = responseMessage(data, { repair });
+  if (repair) {
+    const reason = String(data?.choices?.[0]?.finish_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason || '').toLowerCase();
+    if (['length', 'max_tokens', 'max_output_tokens', 'limit'].includes(reason) || result.content.length > 16000
+        || data?.status === 'incomplete' || data?.incomplete_details || data?.output?.some?.(part => part?.status === 'incomplete'))
+      throw new Error('检修回复过长或不完整，未生成修改单。请缩小检修范围或调整回复长度后重试。');
+    if (['content_filter', 'safety', 'error', 'cancelled', 'tool_calls', 'function_call'].includes(reason)
+        || data?.choices?.[0]?.message?.refusal || data?.choices?.[0]?.message?.tool_calls?.length
+        || data?.choices?.[0]?.message?.function_call || ['failed', 'cancelled'].includes(data?.status)
+        || (Array.isArray(data?.output) && data.output.some(part => part?.type === 'function_call'
+          || (Array.isArray(part?.content) && part.content.some(item => item?.type === 'refusal')))))
+      throw new Error('模型没有正常完成检修，未生成修改单。请检查模型与请求内容。');
+  }
   if (!result.content && (repair || !(includeReasoning && result.reasoning))) throw new Error('接口没有返回正文，请提高回复长度后重试。');
   result.content=result.content.slice(0,16000);
   return includeReasoning ? result : result.content;

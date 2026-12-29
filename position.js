@@ -9,7 +9,7 @@ export function normalizeSize(value) {
 // 还可能带着缩放前的偏移。别把这些中间状态当成最终停靠位置。
 const usableExtent = value => Number.isFinite(value) && value >= 32;
 
-function readViewport(host, doc, previous) {
+export function readViewport(host, doc, previous) {
   const view = host.visualViewport;
   function axis(visible, offset, inner, client, lastSize, lastOffset) {
     if (!usableExtent(visible)) {
@@ -20,6 +20,8 @@ function readViewport(host, doc, previous) {
       return [128, 0]; // 首帧没有可用尺寸，先让最大尺寸的桌宠留在左上角附近。
     }
     const start = Number.isFinite(offset) ? Math.max(0, offset) : 0;
+    // 横屏转回竖屏时，文档和 visualViewport 可能同时保留上一帧的宽度。
+    if (usableExtent(inner) && visible > inner && !start) return [inner, 0];
     if (usableExtent(inner) && start + visible <= inner) return [visible, start];
     const extent = doc.documentElement?.[client];
     const end = Math.max(usableExtent(inner) ? inner : 0, usableExtent(extent) ? extent : 0);

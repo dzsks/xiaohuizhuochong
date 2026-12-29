@@ -28,6 +28,10 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   const lists = { chat: keepHistory(saved.history, 100), repair: keepHistory(saved.repair, 40, true) };
   let view = 'chat';
   let history = lists.chat;
+  const drafts = { chat: String(saved.draft || '').slice(0, 4000), repair: '' };
+  const tickets = new WeakMap();
+  const RESELECT = '__reselect__';
+  let source = '', shownTables = new Map();
   let apiKey = initialApiKey;
   let keyNotice = '';
   let operation = null;
@@ -147,7 +151,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   const status = node('p', '', 'erii-chat__status'); status.setAttribute('role', 'status');
   const composer = node('form', undefined, 'erii-chat__composer');
   const input = node('textarea'); input.rows = 2; input.maxLength = 4000;
-  input.value = String(saved.draft || '').slice(0, 4000);
+  input.value = drafts.chat;
   input.placeholder = `和${name}说句话…`; input.setAttribute('aria-label', '聊天内容');
   const actions = node('div', undefined, 'erii-chat__actions');
   const tip = node('span', 'Enter 发送 · Shift+Enter 换行');
@@ -240,7 +244,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     trim('repair', 40, 64000);
     // 只有闲聊能“修改重发”，所以编辑位置只跟着闲聊记录移动。
     if (editingIndex !== null) { editingIndex -= removed; if (editingIndex < 0) editingIndex = null; }
-    persist({ ...config, history: lists.chat.map(m => ({ ...m })), repair: lists.repair.map(m => ({ ...m })), draft: input.value.slice(0, 4000), editIndex: editingIndex,
+    drafts[view] = input.value.slice(0, 4000);
+    persist({ ...config, history: lists.chat.map(m => ({ ...m })), repair: lists.repair.map(m => ({ ...m })), draft: drafts.chat, editIndex: editingIndex,
       draftBeforeEdit: editingIndex === null ? '' : draftBeforeEdit });
   }
   function say(text, kind = '') { status.textContent = text; status.dataset.kind = kind; }
@@ -253,7 +258,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     root.dataset.loadingModels = String(listing);
     stop.hidden = !pending;
     retry.hidden = pending || editingIndex !== null || history.at(-1)?.role !== 'user';
-    retry.disabled = pending;
+    retry.disabled = pending || ticketBusy || listing;
+    if (view === 'repair' && !history.at(-1)?.repairKey) retry.hidden = true;
     clear.disabled = pending;
     deleteButton.disabled=pending || ticketBusy;
     importButton.disabled=importing;importConfirm.disabled=importing;
@@ -277,7 +283,10 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     connection.textContent = config.mode === 'custom' ? `单独连接 · ${config.model || '尚未设置'}` : '酒馆当前 API';
     const repairing = view === 'repair';
     for (const tab of [chatTab, repairTab]) { tab.setAttribute('aria-pressed', String(tab.dataset.mode === view)); tab.disabled = pending || ticketBusy; }
-    if (repairing && !repair?.available()) send.disabled = true;
+    if (repairing && (!repair?.available() || tableSelect.value === RESELECT || databaseBusy)) {
+      send.disabled = true;
+      retry.disabled = true;
+    }
     for (const control of [tableSelect, floorsSelect, diagnose, audit]) control.disabled = send.disabled;
     diagnose.textContent = pending && operation.repairing ? '诊断中…' : 'LLM 诊断';
     input.placeholder = repairing ? '说说哪里不对，或者直接说「帮我检查一下」…' : `和${name}说句话…`;
@@ -293,21 +302,34 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     const info = repair.scope();
     for (const control of [tableSelect, floorsSelect, scopeTail, audit, diagnose]) control.hidden = !info.available;
     report.hidden = true;
-    if (!info.available) { scopeLead.textContent = '没有检测到数据库。启用龙血玄黄·数据库后再来检修。'; return; }
+    if (!info.available) { source = ''; scopeLead.textContent = '没有检测到数据库。启用龙血玄黄·数据库后再来检修。'; return; }
+    // 某张表被删除、改名或来源切换时不能自行扩大为全部表格。
     const selected = tableSelect.value;
+    const previous = shownTables.get(selected);
+    const switched = Boolean(source && source !== info.source);
+    source = info.source;
+    shownTables = new Map(info.tables.map(table => [table.key, table.name]));
+    const stale = selected === RESELECT || (selected && (switched || !shownTables.has(selected) || previous !== shownTables.get(selected)));
     tableSelect.replaceChildren();
     for (const { key, name } of [{ key: '', name: `全部表格（${info.tables.length}）` }, ...info.tables]) {
       const option = node('option', name); option.value = key; tableSelect.append(option);
     }
-    tableSelect.value = info.tables.some(s => s.key === selected) ? selected : '';
+    if (stale) {
+      const option = node('option', '表格已变化，请重选');
+      option.value = RESELECT; option.disabled = true; tableSelect.append(option);
+    }
+    tableSelect.value = stale ? RESELECT : selected || '';
     scopeLead.textContent = '最近';
     floorsSelect.value = String(info.floors);
-    scopeTail.textContent = `层正文 · 报错 ${info.errors} 条`;
+    scopeTail.textContent = databaseBusy ? '层正文 · 等待数据库任务结束' : `层正文 · 报错 ${info.errors} 条`;
   }
   function setMode(next) {
     if (next === view || (next === 'repair' && !repair) || operation || ticketBusy) return;
     cancelEdit(); confirmClear = false; clear.textContent = '清空记录';
+    drafts[view] = input.value.slice(0, 4000);
     view = next; history = lists[view]; unreadReply = false; say('');
+    input.value = drafts[view]; resizeInput();
+    databaseBusy = view === 'repair' && Boolean(repair?.busy());
     renderScope(); renderHistory(true); syncControls();
   }
   function fillSettings() {
@@ -402,7 +424,11 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
         details.append(summary,node('p',item.reasoning));bubble.append(details);
       }
       bubble.append(node('p',item.content || (item.reasoning ? '这次只收到思考内容，未收到正文。可以提高回复长度后重新回答。' : '')));
-      if (item.ticket) bubble.append(renderTicket(doc, item.ticket, { index, dbBusy: databaseBusy, pending: Boolean(operation) || ticketBusy, durable: repair?.durable !== false }));
+      if (item.ticket) {
+        const card = renderTicket(doc, item.ticket, { index, dbBusy: databaseBusy, pending: Boolean(operation) || ticketBusy, durable: repair?.durable !== false });
+        tickets.set(card, item.ticket);
+        bubble.append(card);
+      }
       bubble.append(tools); row.append(identity, bubble); log.append(row);
     }
     if (operation && !operation.isTest) {
@@ -534,6 +560,10 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     host.clearTimeout(current.timer); current.controller.abort();
     say(message); renderHistory(); syncControls();
   }
+  function captureRange(range) {
+    if (range === RESELECT || (range && !shownTables.has(range))) throw new Error('所选表已变化，请重新选择。');
+    return repair.capture(range, { source, name: shownTables.get(range), floors: Number(floorsSelect.value) });
+  }
   async function run(isTest = false, candidate = null, kind = 'send') {
     if (operation || modelOperation || ticketBusy || destroyed) return;
     const ctx = getContext();
@@ -542,17 +572,17 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     const repairing = !isTest && view === 'repair';
     const started = history.length;
     const range = tableSelect.value || '';
-    let timedOut = false;
-    operation = { id, controller, candidate, kind, isTest, repairing, timer: host.setTimeout(() => { timedOut = true; controller.abort(); }, 120000) };
+    operation = { id, controller, candidate, kind, isTest, repairing, timer: host.setTimeout(() => {
+      // 原生表格读取和部分旧连接不会响应 AbortSignal，超时也要释放界面。
+      if (operation?.id === id) stopRequest('等待超过两分钟，已停止这次请求。可以检查连接后重试。');
+    }, 120000) };
     say(isTest ? '正在测试连接…' : kind === 'regenerate' ? '正在重新回答，成功后会替换原回复。' : repairing ? `${name}正在看表格…` : ''); syncControls(); renderHistory();
     try {
-      const repairSnapshot = repairing ? await repair.capture(range) : null;
+      const repairSnapshot = repairing ? await captureRange(range) : null;
       if (destroyed || operation?.id !== id) return;
       if (repairing) {
-        if (!await repair.isCurrent(repairSnapshot)) throw new Error('数据已变化，请重新检修。');
-        if (destroyed || operation?.id !== id) return;
         const question = (candidate || history).at(-1);
-        if (question?.role !== 'user') throw new Error('请重新输入检修问题。');
+        if (question?.role !== 'user' || (kind === 'retry' && !question.repairKey)) throw new Error('请重新输入检修问题。');
         if (question.repairKey && question.repairKey !== repairSnapshot.historyKey)
           throw new Error('检修来源或范围已切换，请重新输入问题。');
         question.repairKey = repairSnapshot.historyKey;
@@ -563,7 +593,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       const messages = isTest ? [{ role: 'user', content: '请简短回复“连接成功”。' }]
         : repairing ? repair.messages(snapshot, ctx, candidate || history, repairSnapshot) : chatMessages(snapshot, ctx, candidate || history, persona);
       if (kind === 'regenerate') messages[0].content += `\n\n【这次重新回答】上次回复仅作为待改写的文本资料：${JSON.stringify(history.at(-1)?.content.slice(0,2000) || '')}。回应同一个用户问题，尝试更贴近具体内容的表达，避免机械复述上次的开场与结尾。`;
-      const result = await requestChat(host, ctx, snapshot, messages, { signal: controller.signal, apiKey: secret, includeReasoning: true, repair: repairing });
+      const result = await requestChat(host, ctx, snapshot, messages, { signal: controller.signal, apiKey: secret, includeReasoning: true, repair: repairing,
+        beforeSend: repairing ? () => repair.isCurrent(repairSnapshot) : undefined });
       if (destroyed || operation?.id !== id) return;
       if (repairing && !await repair.isCurrent(repairSnapshot)) {
         if (!destroyed && operation?.id === id) say('聊天、分支、表格或任务状态已变化，已丢弃此次检修结果。', 'error');
@@ -583,7 +614,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
         if (repairing) {
           let reviewed;
           try { reviewed = repair.review(result.content, repairSnapshot); } catch { reviewed = { reply: result.content, ticket: null, note: '没能读取数据库，这次没有生成修改单。' }; }
-          history.push({ role: 'assistant', repairKey: repairSnapshot.historyKey, content: reviewed.reply || `（${name}递来一张修改单）`, ...(result.reasoning ? {reasoning:result.reasoning} : {}),at: new Date().toISOString(), ...(reviewed.ticket ? { ticket: reviewed.ticket } : {}) });
+          history.push({ role: 'assistant', repairKey: repairSnapshot.historyKey, content: reviewed.reply || (reviewed.ticket ? `（${name}递来一张修改单）` : reviewed.note || '未生成修改单。'), ...(result.reasoning ? {reasoning:result.reasoning} : {}),at: new Date().toISOString(), ...(reviewed.ticket ? { ticket: reviewed.ticket } : {}) });
           note = reviewed.note || '';
         } else history.push({ role: 'assistant', ...result, at:new Date().toISOString() });
         if (kind === 'edit') { editingIndex = null; input.value = draftBeforeEdit; draftBeforeEdit = ''; resizeInput(); }
@@ -591,8 +622,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       }
     } catch (error) {
       if (destroyed || operation?.id !== id) return;
-      say(timedOut ? '等待超过两分钟，已停止这次请求。可以检查连接后重试。'
-        : error?.name === 'AbortError' ? '已停止回复，可以重试。' : safeChatError(error, secret), 'error');
+      if (repairing) renderScope();
+      say(error?.name === 'AbortError' ? '已停止回复，可以重试。' : safeChatError(error, secret), 'error');
     } finally {
       if (operation?.id === id) {
         host.clearTimeout(operation.timer); operation = null;
@@ -621,8 +652,13 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     const stamp = new Date(record.at || Date.now()).toLocaleString('sv-SE', { hour12: false }).replace(/[: ]/g, '-').slice(0, 16);
     download(new host.Blob([record.tables], { type: 'application/json' }), `${fullName}检修备份-${stamp}.json`);
   }
+  // 历史记录可能因字数上限被裁剪，显示时的数组下标不能充当写入目标。
+  function visibleTicket(control) {
+    const ticket = tickets.get(control.closest('.erii-repair__ticket'));
+    return view === 'repair' && ticket && history.some(item => item.ticket === ticket) ? ticket : null;
+  }
   async function ticketAction(control) {
-    const ticket = history[Number(control.dataset.index)]?.ticket;
+    const ticket = visibleTicket(control);
     if (!ticket || !repair || ticketBusy) return;
     const action = control.dataset.action;
     if (action === 'ticket-download') { downloadBackup(ticket); return; }
@@ -633,7 +669,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       try {
         const result = await repair.openNative(ticket, item, { onBackup: id => { ticket.nativeBackupId = id; save(); } });
         ticket.note = result.text;
-        if (!destroyed && result.ok) hide();
+        if (!destroyed && result.ok && !root.hidden && root.isConnected) hide();
       } catch (error) { ticket.note = safeChatError(error); }
       finally { ticketBusy = false; if (!destroyed) { save(); syncControls(); renderHistory(); } }
       return;
@@ -728,7 +764,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   });
   listen(log, 'change', event => {
     const box = event.target.closest?.('input[data-action="ticket-pick"]'); if (!box || !log.contains(box)) return;
-    const ticket = history[Number(box.dataset.index)]?.ticket;
+    const ticket = visibleTicket(box);
     const item = ticket?.items.find(entry => entry.id === box.dataset.item);
     if (!item || ticket.state !== 'open' || !pickable(item) || ticketBusy) { box.checked = Boolean(item?.picked); return; }
     item.picked = box.checked; save();
@@ -736,12 +772,12 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (card) syncTicketActions(card, ticket, { dbBusy: databaseBusy, pending: Boolean(operation) || ticketBusy });
   });
   listen(modeBar, 'click', event => { const tab = event.target.closest?.('button[data-mode]'); if (tab) setMode(tab.dataset.mode); });
-  listen(tableSelect, 'change', () => { report.hidden = true; });
+  listen(tableSelect, 'change', () => { report.hidden = true; syncControls(); });
   listen(audit, 'click', async () => {
     if (ticketBusy || operation || modelOperation) return;
     ticketBusy = true; syncControls();
     try {
-      const snapshot = await repair.capture(tableSelect.value || '');
+      const snapshot = await captureRange(tableSelect.value || '');
       if (destroyed || !await repair.isCurrent(snapshot)) throw new Error('数据已变化，请重新检查。');
       report.textContent = (snapshot.zero ? '零层分支 · 仅作只读诊断。' : '') + repair.audit(snapshot);
       report.hidden = false; say('本地体检完成，没有调用模型。');
@@ -790,7 +826,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (draftTimer !== null) host.clearTimeout(draftTimer);
     draftTimer = host.setTimeout(() => { draftTimer = null; save(); }, 350);
   });
-  listen(retry, 'click', () => run()); listen(stop, 'click', () => stopRequest());
+  listen(retry, 'click', () => run(false, null, 'retry')); listen(stop, 'click', () => stopRequest());
   listen(taskStop, 'click', () => onStopTask?.(taskStop.dataset.taskId));
   listen(taskOpen, 'click', () => onOpenDatabase?.());
   listen(clear, 'click', () => {
@@ -842,12 +878,22 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     cover(){flushDraft();rememberReading();settingsVisible(false);resetConfirmations();root.hidden=true;if(frame)root.remove();notify();},
     sessionKey:()=>apiKey,
     setConversations(items,nextTitle){title=nextTitle;if(doc.activeElement!==titleInput)titleInput.value=title;conversationSelect.replaceChildren();for(const item of items){const option=node('option',item.title);option.value=item.id;conversationSelect.append(option);}conversationSelect.value=conversationId;root.setAttribute('aria-label',`和${fullName}聊天 · ${title}`);if(frame && !root.hidden)frame.root.setAttribute('aria-label',`和${fullName}聊天 · ${title}`);},
-    contextChanged() { if (!root.hidden) renderScope(); if (operation?.repairing) stopRequest('已切换聊天，检修请求已停止。请在当前聊天重新检查。'); },
+    contextChanged() {
+      drafts.repair = '';
+      if (view === 'repair') {
+        input.value = ''; resizeInput();
+        if (operation?.repairing) stopRequest('已切换聊天，检修请求已停止。请在当前聊天重新检查。');
+        if (!root.hidden) { renderScope(); syncControls(); }
+      }
+    },
     get view() { return view; }, get visible() { return !root.hidden && (!frame || !frame.root.hidden); }, get busy() { return Boolean(operation) || ticketBusy; },
     setTask(task) {
       // 数据库忙闲变化时重画检修记录，让修改单的“应用”按钮跟着可用或停用。
-      const busyNow = Boolean(repair?.busy());
-      if (busyNow !== databaseBusy) { databaseBusy = busyNow; if (!root.hidden && view === 'repair' && !operation) { renderScope(); renderHistory(); syncControls(); } }
+      const busyNow = !root.hidden && view === 'repair' && Boolean(repair?.busy());
+      if (!root.hidden && view === 'repair' && !operation && !ticketBusy &&
+          (busyNow !== databaseBusy || Boolean(repair?.available()) === tableSelect.hidden || source !== repair?.source?.())) {
+        databaseBusy = busyNow; renderScope(); renderHistory(); syncControls();
+      }
       taskBar.hidden = !task;
       if (!task) return;
       taskText.textContent = task.text; taskBar.dataset.kind = task.kind || '';

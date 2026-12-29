@@ -137,3 +137,61 @@ test('switching to a character with no image never restores the previous charact
   assert.deepEqual(changes, []);
   assert.equal(tasks.size, 0);
 });
+
+test('same pose recovers a missing src or an unloaded frame without an error event', async () => {
+  const { loader, element, changes, attempts, tasks } = setup();
+  loader.show(['idle']);
+  await settle();
+  element.removeAttribute('src');
+  loader.show(['idle']);
+  await settle();
+  assert.equal(element.src, 'idle');
+  element.naturalWidth = 0;
+  element.complete = false;
+  loader.recover();
+  await settle();
+  loader.recover();
+  assert.deepEqual(changes, [true, false, true, false, true]);
+  assert.deepEqual(attempts, ['idle', 'idle', 'idle']);
+  assert.equal(tasks.size, 0);
+});
+
+test('coming online resumes failed loads but preserves in-flight decodes and healthy images', async () => {
+  const { loader, failures, attempts, decoding, element, tasks } = setup();
+  failures.add('offline');
+  loader.show(['offline']);
+  await settle();
+  assert.equal(tasks.size, 1);
+  loader.recover();
+  assert.deepEqual(attempts, ['offline']);
+  failures.clear();
+  let done;
+  decoding.set('offline', new Promise(resolve => { done = resolve; }));
+  loader.recover(true);
+  await settle();
+  loader.recover(true);
+  done();
+  await settle();
+  loader.recover(true);
+  assert.equal(element.src, 'offline');
+  assert.deepEqual(attempts, ['offline', 'offline']);
+  assert.equal(tasks.size, 0);
+});
+
+test('a rejected decode or removal during the visible decode falls back without reporting a broken frame', async () => {
+  const { loader, attempts, decoding, element, changes } = setup();
+  decoding.set('bad', { then: (_, reject) => reject(new Error('bad decode')) });
+  let done;
+  const waiting = new Promise(resolve => { done = resolve; });
+  element.decode = () => element.src === 'gone' ? waiting : Promise.resolve();
+  loader.show(['bad', 'gone', 'idle']);
+  await settle();
+  assert.equal(element.src, 'gone');
+  element.removeAttribute('src');
+  done();
+  await settle();
+  assert.deepEqual(attempts, ['bad', 'gone', 'idle']);
+  assert.equal(element.src, 'idle');
+  assert.deepEqual(changes, [true]);
+  loader.destroy();
+});

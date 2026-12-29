@@ -7,11 +7,14 @@ export const KEEP_BACKUPS = 10;
 export function createBackupStore(host) {
   const memory = new Map();
   let database = null;
-  let durable = Boolean(host.indexedDB);
+  let storage;
+  // 禁用站点存储的 WebView 会在读取 indexedDB 属性时直接抛出 SecurityError。
+  try { storage = host.indexedDB; } catch { /* 仅保留本次会话的内存备份 */ }
+  let durable = Boolean(storage);
   function open() {
     database ||= new Promise((resolve, reject) => {
       let request;
-      try { request = host.indexedDB.open(NAME, 1); } catch (error) { reject(error); return; }
+      try { request = storage.open(NAME, 1); } catch (error) { reject(error); return; }
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' }).createIndex('at', 'at');
@@ -50,7 +53,7 @@ export function createBackupStore(host) {
   async function get(id) {
     if (!id) return null;
     if (memory.has(id)) return memory.get(id);
-    if (!host.indexedDB) return null;
+    if (!storage) return null;
     try {
       const db = await open();
       const transaction = db.transaction(STORE, 'readonly');

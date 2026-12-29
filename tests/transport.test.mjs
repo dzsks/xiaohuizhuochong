@@ -159,3 +159,39 @@ test('检修拒绝纯思考和被截断的修改单，普通聊天保留思考�
     { choices: [{ message: { content: '字'.repeat(16001) } }] },
   ]) await assert.rejects(fixture(reply).ask(custom), /未生成修改单/);
 });
+
+test('等原生参数构造结束后重新检查来源，切换或取消时绝不发出检修正文', async () => {
+  const { ask, requests } = fixture();
+  let ready = false;
+  const loadModule = () => ({
+    getChatCompletionModel: () => 'test',
+    async createGenerationParameters() { await Promise.resolve(); ready = true; return { generate_data: {} }; },
+  });
+  await assert.rejects(ask(current, { loadModule, beforeSend: () => !ready }), /未发送/);
+  await assert.rejects(ask(custom, { beforeSend: () => false }), /未发送/);
+  const c = new AbortController();
+  await assert.rejects(ask(custom, { signal: c.signal, beforeSend: async () => { c.abort(); return true; } }), { name: 'AbortError' });
+  assert.equal(requests.length, 0);
+});
+
+test('检修不接受带拒答、工具调用或未完成标记的部分回复', async () => {
+  for (const reply of [
+    { ...answer, status: 'incomplete' }, { ...answer, status: 'cancelled' },
+    { ...answer, incomplete_details: { reason: 'max_output_tokens' } },
+    { ...answer, output: [{ status: 'incomplete' }] },
+    { ...answer, output: [{ type: 'message', content: [{ type: 'refusal' }] }] },
+    { choices: [{ message: { content: '部分回复', tool_calls: [{}] } }] },
+    { choices: [{ message: { content: '部分回复', refusal: '不能继续' } }] },
+    { choices: [{ text: '部分回复', finish_reason: 'content_filter' }] },
+  ]) await assert.rejects(fixture(reply).ask(custom), /未生成修改单/);
+});
+
+test('检修保留单元格内容里的思考标签，仍分离正文前的推理', async () => {
+  const value = '甲"<think>待办</think>乙\\<analysis>原文</analysis>';
+  const text = '<think>推理</think>' + JSON.stringify([{ value }]);
+  for (const data of [text, { choices: [{ message: { content: text } }] }]) {
+    const reply = await fixture(data).ask(custom, { includeReasoning: true });
+    assert.equal(reply.reasoning, '推理');
+    assert.equal(JSON.parse(reply.content)[0].value, value);
+  }
+});

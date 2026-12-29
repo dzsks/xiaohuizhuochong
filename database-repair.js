@@ -6,6 +6,8 @@ const NEEDED = ['exportTableAsJson', 'importTableAsJson', 'updateCell', 'updateR
 const SWITCHED = '聊天、楼层、隔离槽或数据库已变化，请在当前数据上重新检修。';
 const CHANGED = '表格在诊断或确认期间发生了变化，请重新检修。';
 const ZERO = '零层分支仅支持只读诊断，普通表格接口无法安全写入该分支。';
+const NOT_SYNCED = '当前聊天的存档与内存表格还没同步，已暂停检修。请等奶龙加载完成，核对聊天与隔离槽后重试。';
+const NO_HISTORY = '奶龙暂时无法读出当前槽的存档。请核对聊天、隔离槽与表格加载状态后重试。';
 const UNKNOWN = '暂时无法确认数据库模式或数据来源，请等聊天加载完成，或更新奶龙数据库再试。';
 const done = text => ({ ok: true, text });
 const failed = text => ({ ok: false, text });
@@ -14,6 +16,7 @@ const copy = data => JSON.parse(JSON.stringify(data || {}));
 export function createRepairService(host, { backups, busy = () => false }) {
   const api = () => host.AutoCardUpdaterAPI;
   let revision = 0, writing = false;
+  const confirmations = new WeakMap();
   const available = () => NEEDED.every(name => typeof api()?.[name] === 'function');
   function chatKey() {
     const ctx = host.SillyTavern?.getContext?.();
@@ -32,7 +35,7 @@ export function createRepairService(host, { backups, busy = () => false }) {
   }
   function guard(c) {
     if (!c?.scope || !c.frame) return '缺少来源标记，旧版修改单仅供查看和下载备份，请重新检修。';
-    if (c.database !== api() || c.revision !== revision || c.chatKey !== chatKey() || c.scope !== source() || c.frame !== frame(c.floors)) return SWITCHED;
+    if (c.database !== api() || c.revision !== revision || c.chatKey !== chatKey() || c.scope !== source() || c.frame !== frame(c.zero ? 0 : c.floors)) return SWITCHED;
     if (busy() || api().isTableFillInProgress?.()) return '数据库正在处理任务或等待填表，请稍后再试。';
     return '';
   }
@@ -49,7 +52,32 @@ export function createRepairService(host, { backups, busy = () => false }) {
     const current = await mode(c.database);
     return guard(c) || (current?.snapshotToken !== c.zero?.snapshotToken ? (current ? ZERO : SWITCHED) : '');
   }
+  // 隔离槽刚切换时，getTableHistoryContext 先变化，exportTableAsJson 可能仍是上一槽。
+  // 回放只核对各表的真实行、表头和名称。运行时可能补齐模板说明或提升 mate.version。
+  function tableRows(data) {
+    return Object.keys(data || {}).filter(key => key.startsWith('sheet_')).sort().map(key =>
+      [key, data[key]?.name, data[key]?.content]);
+  }
+  async function synced(c) {
+    const db = c.database;
+    const initial = guard(c);
+    if (initial) return initial;
+    if (c.zero || typeof db.exportTableSnapshotsAtMessages !== 'function') return check(c);
+    const index = (host.SillyTavern?.getContext?.()?.chat?.length ?? 0) - 1;
+    if (index < 0) return NO_HISTORY;
+    let replay;
+    try { replay = await db.exportTableSnapshotsAtMessages([index]); }
+    catch { return NO_HISTORY; }
+    const blocked = await check(c) || guard(c);
+    if (blocked) return blocked;
+    const last = replay?.snapshots?.[0];
+    if (!replay?.success || last?.messageIndex !== index || !last.data) return NO_HISTORY;
+    const runtime = tableRows(db.exportTableAsJson());
+    if (!runtime.length || JSON.stringify(runtime) !== JSON.stringify(tableRows(last.data))) return NOT_SYNCED;
+    return '';
+  }
   async function snapshot({ floors = 0, sheetKey = '' } = {}) {
+    floors = Math.min(10, Math.max(0, Math.trunc(floors) || 0));
     if (!available()) throw new Error('未检测到奶龙数据库。');
     const c = { database: api(), chatKey: chatKey(), scope: source(), revision, frame: frame(), sheetKey, presets: [], current: '' };
     if (!c.scope) throw new Error(UNKNOWN);
@@ -59,6 +87,7 @@ export function createRepairService(host, { backups, busy = () => false }) {
     const afterMode = guard(c);
     if (afterMode) throw new Error(afterMode);
     let all;
+    c.floors = floors;
     if (c.zero) {
       const query = { version: 1, snapshotToken: c.zero.snapshotToken };
       const layer = c.database.zeroLayer;
@@ -73,8 +102,9 @@ export function createRepairService(host, { backups, busy = () => false }) {
       }
       if (await check(c) || guard(c)) throw new Error(SWITCHED);
     } else {
-      c.floors = Math.min(10, Math.max(0, Math.trunc(floors) || 0));
-      c.frame = frame(c.floors);
+      c.frame = frame(floors);
+      const issue = await synced(c) || guard(c);
+      if (issue) throw new Error(issue);
       all = copy(c.database.exportTableAsJson());
       try {
         c.presets = (c.database.getPlotPresetNames?.() || []).map(String);
@@ -82,13 +112,15 @@ export function createRepairService(host, { backups, busy = () => false }) {
       } catch { c.presets = []; }
     }
     if (sheetKey && !sheetsOf(all).some(sheet => sheet.key === sheetKey)) throw new Error('所选表已失效，请重新选择。');
+    if (sheetKey && sheetsOf(all).filter(s => s.name === all[sheetKey].name).length !== 1)
+      throw new Error('所选表名称缺失或存在重名，请先在奶龙中核对表名。');
     c.data = sheetKey ? { [sheetKey]: all[sheetKey] } : all;
     c.digest = digestTables(all);
     c.historyKey = JSON.stringify([c.scope, c.zero?.sessionId, c.zero?.branchId, sheetKey, floors]);
     return c;
   }
   async function isCurrent(c) {
-    try { return !(await check(c)) && !guard(c) && (Boolean(c.zero) || c.digest === digestTables(c.database.exportTableAsJson())); }
+    try { return !(await synced(c)) && !guard(c) && (Boolean(c.zero) || c.digest === digestTables(c.database.exportTableAsJson())); }
     catch { return false; }
   }
   async function exclusive(run) {
@@ -100,7 +132,7 @@ export function createRepairService(host, { backups, busy = () => false }) {
   }
   const capture = t => ({ database: api(), chatKey: t.chatKey, scope: t.scope, frame: t.frame, floors: t.floors, revision });
   async function backup(ticket, c, character, onBackup) {
-    const block = await check(c) || guard(c);
+    const block = await synced(c) || guard(c);
     if (block) throw new Error(block);
     const data = copy(c.database.exportTableAsJson());
     if (ticket.beforeDigest !== digestTables(data)) throw new Error(CHANGED);
@@ -171,14 +203,14 @@ export function createRepairService(host, { backups, busy = () => false }) {
     for (const item of items) {
       let outcome;
       try {
-        blocked ||= await check(c) || guard(c);
+        blocked ||= await synced(c) || guard(c);
         const data = !blocked && copy(c.database.exportTableAsJson());
         if (!blocked && digestTables(data) !== digest) blocked = CHANGED;
         if (blocked) outcome = failed(blocked);
         else {
           uncertain = true;
           const result = await applyOne(c.database, data, item);
-          blocked = await check(c) || guard(c);
+          blocked = await synced(c) || guard(c);
           if (blocked) outcome = failed(blocked);
           else {
             const after = c.database.exportTableAsJson();
@@ -208,16 +240,23 @@ export function createRepairService(host, { backups, busy = () => false }) {
     let block = await check(c);
     if (block) return failed(block);
     const record = await backups.get(ticket.backupId);
-    block = await check(c) || guard(c);
+    block = await synced(c) || guard(c);
     if (block) return failed(block);
     if (!record?.tables || record.scope !== c.scope || record.frame !== c.frame || record.chatKey !== c.chatKey ||
         digestTables(JSON.parse(record.tables)) !== ticket.beforeDigest) return failed('备份缺失或与修改单来源不符，没有恢复。');
-    if (!force && (!ticket.digest || digestTables(c.database.exportTableAsJson()) !== ticket.digest))
-      return { ok: false, confirm: true, text: '结果未能核实或表格又有变化。撤销会将当前整份表格恢复到写入前，之后的改动也会丢失。' };
+    // 强制撤销只对用户看到警告时的那一份表格有效，跨刷新或再次改动后重新确认。
+    const current = digestTables(c.database.exportTableAsJson());
+    const approved = confirmations.get(ticket);
+    confirmations.delete(ticket);
+    if (current !== ticket.digest && (!force || approved?.backupId !== ticket.backupId || approved?.digest !== current || approved?.revision !== revision)) {
+      confirmations.set(ticket, { backupId: ticket.backupId, digest: current, revision });
+      return { ok: false, confirm: true, text: (force ? '确认期间数据又有变化，请再次核对。' : '结果未能核实或表格又有变化。') +
+        '撤销会将当前整份表格恢复到写入前，之后的改动也会丢失。' };
+    }
     const unknown = () => ({ ...failed('恢复结果尚未核实，请先在奶龙确认表格和聊天来源，备份仍可下载。'), interrupted: true });
     try {
       if (!await c.database.importTableAsJson(record.tables)) return unknown();
-      block = await check(c) || guard(c);
+      block = await synced(c) || guard(c);
       if (block || digestTables(c.database.exportTableAsJson()) !== ticket.beforeDigest) return unknown();
     } catch { return unknown(); }
     return done('已恢复并核对写入前的表格。');
@@ -226,7 +265,7 @@ export function createRepairService(host, { backups, busy = () => false }) {
     if (!['preset', 'refill'].includes(item?.kind) || item.problem || !ticket.items.includes(item)) return failed('建议已失效。');
     const c = capture(ticket);
     await backup(ticket, c, options.character, options.onBackup);
-    const block = await check(c) || guard(c);
+    const block = await synced(c) || guard(c);
     if (block) return failed(block);
     if (digestTables(c.database.exportTableAsJson()) !== ticket.beforeDigest) return failed(CHANGED);
     const preset = item.kind === 'preset';
@@ -244,5 +283,6 @@ export function createRepairService(host, { backups, busy = () => false }) {
     apply: (ticket, options) => exclusive(() => apply(ticket, options)),
     undo: (ticket, options) => exclusive(() => undo(ticket, options)),
     openNative: (ticket, item, options) => exclusive(() => openNative(ticket, item, options)),
+    get writing() { return writing; },
     chatKey, backup: id => backups.get(id), get durable() { return backups.durable; } };
 }

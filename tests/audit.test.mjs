@@ -60,3 +60,23 @@ test('bounded summary prioritizes malformed entries over repeated-row hints', ()
   assert.match(report, /已省略/);
   assert.doesNotMatch(report, /<修改单>|相同内容/);
 });
+
+test('精简纪要字数偏差只提醒一次，不算结构问题，也不改数据或触发写入', async () => {
+  const { createSummaryTemplate } = await import('../summary-template.js');
+  const data = createSummaryTemplate();
+  const sheet = Object.values(data).find(t => t.name === '纪要表');
+  sheet.content[0].push('召回标签');
+  for (const n of [599, 600, 800, 801]) {
+    sheet.content.push([String(n), 'AM' + String(n).padStart(4, '0'), '时间', '概览', '🚀'.repeat(n - 1) + '。\n  ', '', '测试']);
+  }
+  const before = structuredClone(data);
+  const result = auditTables(data);
+  assert.deepEqual(data, before);
+  assert.match(result, /未发现结构问题，另有 1 条提示/);
+  assert.match(result, /第 4 行正文 801 字，共 2 条.*仅提醒/);
+  assert.doesNotMatch(result, /🚀/);
+  sheet.content.pop();
+  assert.match(auditTables(data), /第 1 行正文 599 字.*仅提醒/);
+  sheet.sourceData.note = '原版纪要';
+  assert.doesNotMatch(auditTables(data), /正文|600～800/);
+});

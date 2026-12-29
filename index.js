@@ -16,6 +16,8 @@ import { SkinModel } from './skin-model.js';
 import { CareModel, MOOD_NAMES, dayKey } from './care-model.js';
 import { createLinePicker, taskKind, timeOfDay } from './lines.js';
 import { createNotebook } from './notebook.js';
+import { installSummaryTemplate } from './template-install.js';
+import { summaryOptions, configureSummaryUpdates } from './summary-options.js';
 import { createPetHouse } from './pet-house.js';
 import { createEffects, resolveTier } from './effects.js';
 import { openDatabasePage, pageForNotice } from './database-shortcuts.js';
@@ -27,7 +29,7 @@ import { createTicket, describeErrors, describeFloors, describeTables, recentFlo
 import { WATCH, clampEvery, createFloorCounter, decideWatch, shouldAsk, watchMessages } from './watch.js';
 
 const ID = 'erii-database-pet';
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const defaults = { enabled: true, idleActions: true, edgePeeks: true, healingStories: true, hideOriginal: true, taskDetails: null, size: 88, side: 'right', position: null,
   character: DEFAULT_CHARACTER, taskTalk: true, needs: true, effects: 'auto', watch: false, watchEvery: WATCH.every, repairFloors: 3 };
 const CHAT_CONNECTION = ['mode', 'url', 'model', 'maxTokens', 'rememberKey', 'replyStyle', 'nickname'];
@@ -90,10 +92,12 @@ export function createCompanion(host, context) {
   const effects = createEffects(host, { tier: fxTier });
   // 检修：写入前的备份存在浏览器本地；写入只走数据库公开接口。旁观陪聊：只数开启后新出现的楼层。
   const backups = createBackupStore(host);
-  const databaseBusy = () => {
+  let installingTemplate = false;
+  const nativeBusy = () => {
     try { return readDatabaseView(doc, host).busy || Boolean(model.snapshot.busy); }
     catch { return Boolean(model.snapshot.busy); }
   };
+  const databaseBusy = () => installingTemplate || nativeBusy();
   const repairService = createRepairService(host, { backups, busy: databaseBusy });
   const floorCounter = createFloorCounter();
   let watchDue = 0;
@@ -111,6 +115,7 @@ export function createCompanion(host, context) {
   let previousHistory = 0;
   const noticeSources = new WeakMap();
   let settingsMount = null;
+  let settingsParts = [];
   let settingsControls = null;
   let point = null;
   let dragging = null;
@@ -202,7 +207,32 @@ export function createCompanion(host, context) {
   });
   messageActions.append(messageStop, extraActions, messageLook, messageReply);
   message.append(messageName, messageLine, messageText, messageActions);
+  function previewSummary() {
+    const api = host.AutoCardUpdaterAPI;
+    return { api, scope: repairService.source(), chat: repairService.chatKey(), ...summaryOptions(api),
+      hasMessages: Boolean(host.SillyTavern?.getContext?.()?.chat?.length) };
+  }
+  async function installSummary(shown, choices) {
+    const sameContext = () => !destroyed && shown.api === host.AutoCardUpdaterAPI
+      && shown.scope === repairService.source() && shown.chat === repairService.chatKey();
+    const busy = () => !sameContext() || switching || repairService.writing || chat?.busy || nativeBusy();
+    if (installingTemplate || busy()) return { ok: false, message: '当前任务未结束或聊天已切换，请稍后重新确认导入。' };
+    installingTemplate = true;
+    repairService.invalidate();
+    try {
+      const result = await installSummaryTemplate(host, { busy, applyHere: choices.here });
+      if (!result.ok) return result;
+      if (!sameContext()) return { ok: false, message: '已切换页面或聊天，请核对模板。未更改自动填表和回复阈值。' };
+      const note = configureSummaryUpdates(shown.api, shown, choices);
+      return { ...result, message: [result.message, result.warning, note].filter(Boolean).join(' ') };
+    } finally {
+      installingTemplate = false;
+      repairService.invalidate();
+      if (!destroyed) update();
+    }
+  }
   const notebook = createNotebook(doc, { id: ID, actions: {
+    previewSummary, installSummary, layout: () => { if (!destroyed) scheduleLayout(); },
     close: () => setNotebook(false), native: showNativeMenu, diagnose: () => { chat?.open(); chat?.setMode('repair'); }, shortcut: page => openPage(page), leisure: pose => { if (model.leisure(pose)) { setNotebook(false); update(); } },
     gift: () => giveGift(), clean: () => cleanCharacter(character.id), story: () => tellStory(),
     chat: () => chat?.open(), life: () => life?.open(), house: () => house?.open(), mall: () => mall?.open(),
@@ -295,7 +325,7 @@ export function createCompanion(host, context) {
   function readArt(force = false) {
     if (!force && Date.now() - artCheckedAt < 2000) return databaseArt;
     artCheckedAt = Date.now();
-    databaseArt = readDeskPetImages(doc, host);
+    databaseArt = readDeskPetImages(doc, host, { force });
     return databaseArt;
   }
   function artFor(item) {
@@ -312,6 +342,7 @@ export function createCompanion(host, context) {
   }
   function setNotebook(open) {
     if (open) { chat?.close(); life?.close(); house?.close(); mall?.close(false); storyteller.dismiss(); }
+    if (!open) notebook.cancelPreview();
     notebookRoot.hidden = !open;
     if (open) overlay.hidden = false;
     portrait.setAttribute('aria-expanded', String(open));
@@ -364,6 +395,7 @@ export function createCompanion(host, context) {
       title: care.state(character.id).nickname ? `${care.state(character.id).nickname}的小本子` : character.notebookTitle,
       care: { ...view, honor: character.titles[view.tier], moodName: MOOD_NAMES[view.mood] },
       needsEnabled: settings.needs !== false, connection: connectionText(snapshot), connected: snapshot.connected,
+      repairBusy: repairService.writing || chat?.busy,
       tasks: snapshot.tasks, history: model.history, busy: snapshot.busy, enabled: settings.enabled !== false,
     });
     scheduleLayout();
@@ -520,9 +552,9 @@ export function createCompanion(host, context) {
   }
   // 聊天窗检修模式用的桥：读资料、出修改单、写入和撤销都在这里转给 database-repair.js。
   function repairBridge(who) {
-    const persona = { prompt: who.persona, relationship: who.relationship };
     return {
       available: () => repairService.available(),
+      source: repairService.source,
       busy: databaseBusy,
       get durable() { return backups.durable; },
       scope() {
@@ -530,20 +562,26 @@ export function createCompanion(host, context) {
         let tables = [];
         try { if (available) tables = sheetsOf(host.AutoCardUpdaterAPI.exportTableAsJson()).map(({ key, name }) => ({ key, name })); }
         catch { /* 即将加载 */ }
-        return { available, tables, floors: settings.repairFloors, errors: recentErrors().length };
+        return { available, source: repairService.source(), tables, floors: settings.repairFloors, errors: recentErrors().length };
       },
       setFloors(count) { settings.repairFloors = Math.min(REPAIR_LIMITS.floors, Math.max(0, Math.round(Number(count) || 0))); save(); },
-      capture: sheetKey => repairService.snapshot({ floors: settings.repairFloors, sheetKey }),
+      async capture(sheetKey, expected) {
+        const snapshot = await repairService.snapshot({ floors: expected.floors, sheetKey });
+        if (snapshot.scope !== expected.source || (sheetKey && snapshot.data[sheetKey]?.name !== expected.name))
+          throw new Error('检修来源或表名已变化，请重新选择范围。');
+        return snapshot;
+      },
       audit: snapshot => auditTables(snapshot.data),
       isCurrent: snapshot => repairService.isCurrent(snapshot),
       messages(config, ctx, list, snapshot) {
         const description = describeTables(snapshot.data);
         snapshot.omitted = description.skipped;
+        snapshot.truncated = description.truncated;
         const relevant = list.filter(item => item.repairKey === snapshot.historyKey);
-        return repairMessages(config, ctx, relevant, { persona, name: who.name, material: {
+        return repairMessages(config, ctx, relevant, { name: who.name, material: {
           tables: description.text, errors: snapshot.zero ? '' : describeErrors(recentErrors()),
           audit: auditTables(snapshot.data), readOnly: Boolean(snapshot.zero),
-          floors: describeFloors(recentFloors(snapshot.branchChat ?? ctx.chat, settings.repairFloors)), presets: snapshot.presets, current: snapshot.current } });
+          floors: describeFloors(recentFloors(snapshot.branchChat ?? ctx.chat, snapshot.floors)), presets: snapshot.presets, current: snapshot.current } });
       },
       openNative: (ticket, item, options) => repairService.openNative(ticket, item, { ...options, character: who.id }),
       review: (text, snapshot) => createTicket(text, snapshot),
@@ -560,7 +598,7 @@ export function createCompanion(host, context) {
     const ctx = host.SillyTavern?.getContext?.();
     if (!ctx) return;
     floorCounter.observe(chatKeyOf(ctx), ctx.chat);
-    if (kind === 'changed') { repairService.invalidate(); chat?.contextChanged(); cancelWatch(); }
+    if (kind === 'changed') { notebook.cancelPreview(); repairService.invalidate(); chat?.contextChanged(); cancelWatch(); }
     // 只在角色回复写完后考虑评论，用户刚发出消息时正文还不完整。
     if (kind === 'received' && settings.watch && floorCounter.pending >= settings.watchEvery) watchDue ||= Date.now() + WATCH.settle;
   }
@@ -671,7 +709,7 @@ export function createCompanion(host, context) {
       portrait.title = `${poseLabel(character, pose.startsWith('native-') ? 'idle' : pose)} · 轻点互动 · 拖动移动 · 右键看小本子`;
     }
     root.dataset.interaction = model.lastInteraction;
-    const replace = settings.enabled !== false && settings.hideOriginal && snapshot.connected && hasDecodedPose && root.isConnected && overlay.isConnected;
+    const replace = settings.enabled !== false && settings.hideOriginal && snapshot.connected && hasDecodedPose && sprite.isConnected && root.isConnected && overlay.isConnected;
     if (doc.body.hasAttribute('data-erii-replace-database-pet') !== Boolean(replace))
       doc.body.toggleAttribute('data-erii-replace-database-pet', Boolean(replace));
     const activeTask = currentTask();
@@ -687,7 +725,7 @@ export function createCompanion(host, context) {
     const feedback = stopFeedback?.until > now && snapshot.busy
       && (!snapshot.activeTaskId || stopFeedback.taskId === snapshot.activeTaskId) ? stopFeedback : null;
     const showDetails = settings.taskDetails ?? snapshot.showRealWork ?? false;
-    const progress = showDetails && task
+    const progress = (failureNotice || showDetails) && task
       ? [task.feature || '数据库任务', task.detail].filter(Boolean).join('\n')
       : (settings.taskDetails === null && slide?.text) || (task?.busy ? `正在${task.feature || '处理任务'}…` : task?.feature || '数据库正在处理任务，等待进度同步…');
     const detail = [record?.code, record?.hint?.summary, ...(record?.hint?.steps || [])].filter(Boolean);
@@ -715,7 +753,7 @@ export function createCompanion(host, context) {
       const canStop = Boolean(showTask && hasTaskMessage && activeTask?.action?.run);
       messageStop.hidden = !canStop;
       messageStop.dataset.taskId = activeTask?.id || '';
-      messageStop.disabled = taskStopBusy;
+      messageStop.disabled = taskStopBusy || Boolean(slide?.actionBusy);
       messageStop.textContent = taskStopBusy ? '停止中…' : (activeTask?.action?.label || '停止');
       messageLook.hidden = !(showTask && failureNotice && !feedback);
       messageLook.dataset.page = failureNotice ? pageForNotice(statusText) : '';
@@ -725,7 +763,7 @@ export function createCompanion(host, context) {
     }
     const panelTask = showTask && !joke ? {
       text: statusText, id: activeTask?.id, kind: feedback?.kind || record?.kind || '',
-      canStop: Boolean(hasTaskMessage && activeTask?.action?.run), pending: taskStopBusy,
+      canStop: Boolean(hasTaskMessage && activeTask?.action?.run), pending: taskStopBusy || Boolean(slide?.actionBusy),
     } : null;
     chat?.setTask(panelTask); life?.setTask(panelTask); mall?.setTask(panelTask); life?.render(); mall?.render();
     const hadLifeBubble = !lifeBubble.hidden;
@@ -799,6 +837,8 @@ export function createCompanion(host, context) {
   function switchCharacter(id) {
     const next = resolveCharacter(id);
     if (switching || next.id === character.id) return false;
+    if (installingTemplate) { speak('正在导入模板，请稍后再换桌宠。', 4000, true); return false; }
+    if (repairService.writing) { speak('检修正在保存，请稍后再换桌宠。', 4000, true); return false; }
     if (usesDatabaseArt(next) && !readArt(true)) return false;
     switching = true;
     say('switchOut', 900, true);
@@ -807,6 +847,7 @@ export function createCompanion(host, context) {
     const timer = host.setTimeout(() => {
       timers.delete(timer);
       if (destroyed) return;
+      if (repairService.writing) { switching = false; return; }
       const chatWasOpen = chat?.visible;
       const seenToday = care.state(next.id).lastSeen === dayKey(Date.now());
       character = next; settings.character = next.id;
@@ -847,8 +888,9 @@ export function createCompanion(host, context) {
     return result;
   }
   function mountSettings() {
-    if (settingsMount?.isConnected) return;
     if (settingsMount) {
+      if (settingsParts.some(part => part.parentNode !== settingsMount)) settingsMount.replaceChildren(...settingsParts);
+      if (settingsMount.isConnected) return;
       const container = doc.getElementById('extensions_settings2') || doc.getElementById('extensions_settings');
       if (container) {
         const clone = doc.getElementById(settingsMount.id);
@@ -989,6 +1031,7 @@ export function createCompanion(host, context) {
       for (const control of rosterButtons) control.setAttribute('aria-pressed', String(control.dataset.id === character.id));
     } };
     settingsControls.sync();
+    settingsParts = Array.from(settingsMount.children);
     target.append(settingsMount);
   }
 
@@ -999,10 +1042,11 @@ export function createCompanion(host, context) {
     holdTimer = null; mobileBookTimer = null;
   }
   async function stopDatabaseTask(displayedId) {
-    if (taskStopBusy) return;
+    if (taskStopBusy || model.snapshot.slide?.actionBusy) return;
+    const displayedAction = currentTask()?.action?.run;
     dataSource?.refresh();
     const task = currentTask();
-    if (!task?.action?.run || task.id !== displayedId) {
+    if (!task?.action?.run || task.id !== displayedId || task.action.run !== displayedAction || model.snapshot.slide?.actionBusy) {
       stopFeedback = { taskId: task?.id || '', text: '任务提示已更新，请确认后再停止。', kind: 'warning', until: Date.now() + 8000 };
       update(); return;
     }
@@ -1118,7 +1162,7 @@ export function createCompanion(host, context) {
     if (!dragging.moved && Math.hypot(dx, dy) < (event.pointerType === 'touch' ? 8 : 6)) return;
     if (!dragging.moved) {
       dragging.moved = true; clearHold(); model.interruptLocal();
-      notebookRoot.hidden = true; portrait.setAttribute('aria-expanded', 'false');
+      notebook.cancelPreview(); notebookRoot.hidden = true; portrait.setAttribute('aria-expanded', 'false');
       root.dataset.dragging = 'true';
       update();
     }
@@ -1199,14 +1243,22 @@ export function createCompanion(host, context) {
   }
   const frame = host.setInterval(() => { if (!doc.hidden) update(); }, 250);
   timers.add(frame);
+  // 宿主有时只重写容器的内容。保留绑定过事件和动画的原节点，避免出现不可点击的副本。
+  const parts = [[root, portrait], [portrait, edgeFrame], [edgeFrame, sway], [sway, breath],
+    [breath, stage], [stage, sprite, fallback], [overlay, message, notebookRoot, storyBubble, lifeBubble]];
   function restoreNodes() {
     if (!doc.body || destroyed) return false;
     let changed = false;
     for (const node of [root, overlay]) {
-      if (node.isConnected) continue;
+      if (node.parentNode === doc.body) continue;
       const clone = doc.getElementById(node.id);
-      if (clone?.classList.contains('erii-companion')) clone.replaceWith(node);
-      else doc.body.append(node);
+      if (clone && clone !== node && clone.classList.contains('erii-companion')) clone.remove();
+      doc.body.append(node);
+      changed = true;
+    }
+    for (const [container, ...children] of parts) {
+      if (children.every(child => child.parentNode === container)) continue;
+      container.replaceChildren(...children);
       changed = true;
     }
     return changed;
@@ -1217,16 +1269,19 @@ export function createCompanion(host, context) {
     if (layoutFrame !== null) host.cancelAnimationFrame(layoutFrame);
     layoutFrame = null;
     if (dragging) cancelDrag();
-    artCheckedAt = 0; lastPose = '';
-    if (hasDecodedPose && sprite.complete && !sprite.naturalWidth) loader.reset();
-    watchInput(); position(); dataSource?.refresh(); update();
+    if (usesDatabaseArt(character)) readArt(true);
+    lastPose = '';
+    mountSettings(); watchInput(); position(); dataSource?.refresh(); update();
+    loader.recover(true);
   }
   listen(host, 'pageshow', resume);
+  listen(host, 'online', () => loader.recover(true));
   listen(host, 'focus', resume);
   listen(doc, 'visibilitychange', resume);
   const detection = host.setInterval(() => {
     if (destroyed || !doc.body) return;
     if (restoreNodes()) resume();
+    else if (!doc.hidden) loader.recover();
     if (!doc.hidden && viewportChanged(host, doc, bounds)) scheduleLayout(true);
     connect(); mountSettings(); watchInput(); bindChatEvents();
   }, 1500);
@@ -1366,7 +1421,7 @@ export function createCompanion(host, context) {
       for (const timer of timers) { host.clearInterval(timer); host.clearTimeout(timer); }
       timers.clear();
       notebook.destroy(); root.remove(); overlay.remove(); settingsMount?.remove();
-      doc.body.removeAttribute('data-erii-replace-database-pet');
+      doc.body?.removeAttribute('data-erii-replace-database-pet');
     },
   };
 }
@@ -1376,7 +1431,7 @@ function bootstrap(attempt = 0) {
   if (stopped || active) return;
   let context;
   try { context = window.SillyTavern?.getContext?.(); } catch { /* host starting */ }
-  if (context?.extensionSettings && typeof context.saveSettingsDebounced === 'function') {
+  if (window.document?.body && context?.extensionSettings && typeof context.saveSettingsDebounced === 'function') {
     active = createCompanion(window, context);
     window.addEventListener('pagehide', onPageHide);
   } else bootTimer = setTimeout(() => bootstrap(attempt + 1), attempt < 100 ? 200 : 2000);

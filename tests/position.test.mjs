@@ -45,3 +45,11 @@ test('keyboard, compact viewports, and interrupted drag leave the portrait acces
   const small = readBounds({ ...host, visualViewport: { width: 40, height: 36 } }, doc, 88);
   assert.equal(dockEdge(fromRatio(saved, small), small), null);
 });
+
+test('stale document and visual widths after rotation cannot strand the pet in landscape', () => {
+  const layout = { ...doc, documentElement: { clientWidth: 640, clientHeight: 360 } };
+  const rotating = { ...host, visualViewport: { width: 640, height: 360, offsetLeft: 0 } };
+  const bounds = readBounds(rotating, layout, 112);
+  assert.ok(fromRatio(saved, bounds).x + bounds.size <= host.innerWidth);
+  assert.ok(viewportChanged(host, layout, bounds));
+});

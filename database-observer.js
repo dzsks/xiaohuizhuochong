@@ -13,6 +13,7 @@ export function findComponent(root, name) {
     if (!node || typeof node !== 'object' || seen.has(node)) continue;
     seen.add(node);
     const component = node.component;
+    if (component?.isUnmounted || node.isUnmounted) continue;
     if ((component?.type?.__name || node.type?.__name) === name) return component || node;
     if (component?.subTree) queue.push(component.subTree);
     if (Array.isArray(node.children)) queue.push(...node.children);
@@ -24,6 +25,31 @@ export function findComponent(root, name) {
 
 // Vue 的 setupState 可能直接保存值，也可能保存尚未解包的 ref。
 const unref = item => item && typeof item === 'object' && 'value' in item ? item.value : item;
+// 奶龙每次更新进度都会重建任务动作。用任务和排队通知首次出现时的来源判断归属，
+// 不能让换聊天后的新回调或下一轮轮播把旧任务变成当前任务。只为仍在队列中的 ID 保留来源。
+const origins = new WeakMap();
+function trackSources(host, api, layer, tasks, notices, slide, task) {
+  if (!layer) return () => true;
+  const previous = origins.get(layer);
+  const next = new Map();
+  origins.set(layer, next);
+  if (!tasks?.length && !notices?.length && !task && !slide?.notice) return () => true;
+  const source = { api, scope: scopeOf(host, api) };
+  const remember = (type, item) => {
+    if (!item?.id) return;
+    const key = type + item.id;
+    next.set(key, previous?.get(key) || source);
+  };
+  if (Array.isArray(tasks)) for (const item of tasks) remember('task:', item);
+  if (Array.isArray(notices)) for (const item of notices) remember('notice:', item);
+  remember('task:', task);
+  remember('notice:', slide?.notice);
+  return (type, item) => {
+    const owner = next.get(type + item?.id);
+    return !owner || (owner.api === api && owner.scope === source.scope);
+  };
+}
+
 function readFrame(doc, host) {
   const api = host?.AutoCardUpdaterAPI;
   const root = doc.getElementById('acu-app-v2');
@@ -44,11 +70,12 @@ function readFrame(doc, host) {
   // 原桌宠关掉后，任务仍在 activity 中。轮播切页时要等 Vue 的 props 追上最新任务，不能向旧按钮转发点击。
   const slide = props?.slide;
   const latest = unref(carousel?.slide);
-  const synced = latest === undefined || (latest?.key === slide?.key && latest?.type === slide?.type
-    && latest?.taskId === slide?.taskId && latest?.notice?.id === slide?.notice?.id);
-  const visible = connected && !silent && synced;
-  const current = visible && (!slide || slide.type === 'task') ? props.task : null;
-  const task = current && !(current.busy && busy === false) && (!slide?.taskId || slide.taskId === current.id)
+  const belongs = trackSources(host, api, layer, live, unref(hubState?.snapshot)?.notices, latest ?? slide, props?.task);
+  const synced = latest === undefined || latest === slide;
+  const visible = connected && !silent && synced && belongs('notice:', slide?.notice);
+  const current = visible && ((!slide && latest === undefined) || slide?.type === 'task') ? props.task : null;
+  const task = current && belongs('task:', current) && !(current.busy && busy === false)
+    && (!slide?.taskId || slide.taskId === current.id)
     && (!Array.isArray(live) || live.some(item => item.id === current.id && item.busy === current.busy
       && item.action?.run === current.action?.run)) ? current : null;
   const showRealWork = props?.showRealWork ?? unref(hubState?.showRealWork);
@@ -56,6 +83,7 @@ function readFrame(doc, host) {
   const motion = unref(pet?.setupState?.motion) ?? pet?.props?.appearance?.motion;
   return {
     api, bubble, carousel, connected, silent: silent === true, task,
+    actionBusy: Boolean(running.has(doc) || props?.actionBusy || unref(carousel?.actionBusy)),
     slide: visible && (slide?.type !== 'task' || task) ? slide : null,
     showRealWork: typeof showRealWork === 'boolean' ? showRealWork : undefined,
     nativePose: typeof pose === 'string' && /^[a-z-]{1,32}$/.test(pose) ? pose : '',
@@ -64,7 +92,7 @@ function readFrame(doc, host) {
     source: connected ? 'database-view' : root ? 'unsupported-view' : 'waiting',
     busy: queued || busy === true || task?.busy === true || (Array.isArray(live) && live.some(item => item.busy)),
     activityKnown: queued || typeof busy === 'boolean' || Array.isArray(live) || task?.busy === true,
-    liveIds: Array.isArray(live) ? new Set(live.map(item => item.id)) : null,
+    live: connected && !silent && Array.isArray(live) ? live.filter(item => belongs('task:', item)) : null,
   };
 }
 
@@ -88,20 +116,21 @@ function bindAction(doc, host, frame, action, index = -1) {
   const label = clean(action.label) || (isTask ? '停止' : '操作');
   const variant = action.variant === 'danger' ? 'danger' : 'default';
   const previous = bindings.get(action);
-  const { api, bubble, slide } = frame;
+  const { api, bubble, slide, carousel } = frame;
   const busy = isTask && frame.task.busy;
   if (previous && previous.api === api && previous.bubble === bubble && previous.id === id && previous.index === index
-    && previous.slide === slide && previous.busy === busy && previous.handler === handler && previous.button.label === label && previous.button.variant === variant) return previous.button;
+    && previous.slide === slide && previous.carousel === carousel && previous.busy === busy && previous.handler === handler && previous.button.label === label && previous.button.variant === variant) return previous.button;
   const scope = scopeOf(host, api);
   const button = { label, variant, async run() {
     const next = readFrame(doc, host);
     const item = isTask ? next.task : next.notice;
     const latest = isTask ? item?.action : item?.actions?.[index];
-    if (next.api !== api || next.bubble !== bubble || next.slide !== slide || item?.id !== id || latest !== action || latest.run !== handler
+    if (next.api !== api || next.bubble !== bubble || next.carousel !== carousel || next.slide !== slide
+      || item?.id !== id || latest !== action || latest.run !== handler
       || scope === null || scopeOf(host, api) !== scope || (isTask && item.busy !== busy)) {
       throw new Error('数据库提示或聊天已切换，请查看最新提示。');
     }
-    if (running.has(doc) || bubble.props.actionBusy || unref(next.carousel?.actionBusy)) throw new Error('数据库正在处理上一项操作。');
+    if (next.actionBusy) throw new Error('数据库正在处理上一项操作。');
     running.add(doc);
     try {
       if (isTask && typeof next.carousel?.runTaskAction === 'function') await next.carousel.runTaskAction();
@@ -109,14 +138,14 @@ function bindAction(doc, host, frame, action, index = -1) {
       else await latest.run();
     } finally { running.delete(doc); }
   } };
-  bindings.set(action, { api, bubble, slide, busy, id, index, handler, button });
+  bindings.set(action, { api, bubble, carousel, slide, busy, id, index, handler, button });
   return button;
 }
 
 // 每片只绑定一次。关闭和动作都要核对当前片，避免用户点到上一片时误关下一片。
 const slideBindings = new WeakMap();
 function bindSlide(doc, host, frame) {
-  const { api, bubble, carousel, slide, task, notice } = frame;
+  const { api, bubble, carousel, slide, task, notice, actionBusy } = frame;
   if (!slide || !['notice', 'task', 'joke'].includes(slide.type)) return null;
   const id = clean(task?.id || notice?.id);
   const key = clean(slide.key) || id;
@@ -130,7 +159,8 @@ function bindSlide(doc, host, frame) {
   if (previous && previous.api === api && previous.bubble === bubble && previous.carousel === carousel
     && previous.key === key && previous.id === id && previous.dismissible === dismissible) {
     const last = previous.result;
-    if (last.heading !== heading || last.text !== text || last.word !== word) previous.result = { ...last, heading, text, word };
+    if (last.heading !== heading || last.text !== text || last.word !== word || last.actionBusy !== actionBusy)
+      previous.result = { ...last, heading, text, word, actionBusy };
     return previous.result;
   }
   const scope = dismissible ? scopeOf(host, api) : null;
@@ -151,7 +181,7 @@ function bindSlide(doc, host, frame) {
         if (next.api !== api || next.bubble !== bubble || next.carousel !== carousel || next.slide !== slide) return false;
         if (name === 'dismissTask' && (!next.task?.dismissible || next.task.id !== id
           || scope === null || scopeOf(host, api) !== scope)) return false;
-        if (running.has(doc) || unref(carousel.actionBusy)) return false;
+        if (name !== 'pause' && next.actionBusy) return false;
         carousel[name]();
         paused = name === 'pause';
         return true;
@@ -159,7 +189,7 @@ function bindSlide(doc, host, frame) {
     };
   }
   const result = {
-    key, type: slide.type, id, heading, text, word,
+    key, type: slide.type, id, heading, text, word, actionBusy,
     pause: typeof carousel?.resume === 'function' ? control('pause') : null, resume: control('resume'),
     skip: slide.type !== 'task' ? control('skip') : null,
     dismiss: dismissible ? control('dismissTask') : null,
@@ -169,28 +199,36 @@ function bindSlide(doc, host, frame) {
 }
 
 function diagnostic(item, bubble) {
-  const state = item.kind === 'error' ? bubble.setupState : null;
+  const state = item.kind === 'error' ? bubble?.setupState : null;
   const hint = unref(state?.errorHint);
   const code = clean(unref(state?.errorCodeLabel)) || clean(item.code) || clean(hint?.code);
   return { code, hint: hint ? { summary: clean(hint.summary),
     steps: Array.isArray(hint.steps) ? hint.steps.map(clean).filter(Boolean) : [] } : null };
 }
 
+function taskSummary(item, bubble) {
+  return { id: clean(item.id), feature: clean(item.feature), detail: typeof item.detail === 'string' ? item.detail : '',
+    kind: tone(item.kind), busy: item.busy === true, dismissible: item.dismissible === true,
+    ...diagnostic(item, bubble), action: null };
+}
+
 export function readDatabaseView(doc, host = doc.defaultView) {
   const frame = readFrame(doc, host);
-  const { connected, source, busy, activityKnown, silent, liveIds, bubble, task: current, notice: incoming } = frame;
+  const { connected, source, busy, activityKnown, silent, live, bubble, task: current, notice: incoming } = frame;
   const task = current && typeof current.id === 'string' ? {
-    id: clean(current.id), feature: clean(current.feature), detail: typeof current.detail === 'string' ? current.detail : '',
-    kind: tone(current.kind), busy: current.busy === true, dismissible: current.dismissible === true,
-    ...diagnostic(current, bubble), action: bindAction(doc, host, frame, current.action),
+    ...taskSummary(current, bubble), action: bindAction(doc, host, frame, current.action),
   } : null;
+  // 并行任务可以立即列在小本子里。只有轮播当前片有操作和对应的原生错误提示。
+  const liveTasks = live?.filter(item => typeof item.id === 'string').slice(-20)
+    .map(item => item.id === task?.id ? task : taskSummary(item));
+  if (task && liveTasks && !liveTasks.includes(task)) liveTasks.splice(19, 1, task);
   const notice = incoming && typeof incoming.id === 'string' ? {
     id: clean(incoming.id), title: clean(incoming.title), text: clean(incoming.text),
     kind: tone(incoming.kind), createdAt: Number(incoming.createdAt) || 0, ...diagnostic(incoming, bubble),
     actions: Array.isArray(incoming.actions)
       ? incoming.actions.map((action, index) => bindAction(doc, host, frame, action, index)).filter(Boolean) : [],
   } : null;
-  return { connected, source, busy, activityKnown, silent, liveIds, task, notice,
+  return { connected, source, busy, activityKnown, silent, liveTasks, task, notice,
     slide: bindSlide(doc, host, frame), showRealWork: frame.showRealWork,
     nativePose: frame.nativePose, nativeFlipped: frame.nativeFlipped, nativeMotion: frame.nativeMotion };
 }
@@ -263,14 +301,15 @@ export function createDatabaseObserver(host, { now = () => Date.now(), interval 
     let view;
     try { view = readDatabaseView(host.document, host); }
     catch { view = { connected: false, source: 'unsupported-view', busy: false, activityKnown: false }; }
-    if (!view.connected || !view.busy || view.silent) observed.clear();
-    if (view.task) {
+    // 旧版没有完整任务列表时保留最近见到的只读记录。
+    if (view.liveTasks || !view.connected || !view.busy || view.silent) observed.clear();
+    if (!view.liveTasks && view.task) {
       observed.delete(view.task.id);
       observed.set(view.task.id, { task: view.task, seenAt: now() });
     }
-    for (const [id, record] of observed) if ((view.liveIds && !view.liveIds.has(id)) || now() - record.seenAt > 15000) observed.delete(id);
-    // Only report tasks actually observed in the database's carousel, not a made-up total.
-    const tasks = view.busy ? [...observed.values()].map(({ task }) => task.id === view.task?.id ? task : { ...task, action: null }).slice(-20) : view.task ? [view.task] : [];
+    for (const [id, record] of observed) if (now() - record.seenAt > 15000) observed.delete(id);
+    const tasks = view.liveTasks ?? [...observed.values()].slice(-20)
+      .map(({ task }) => task.id === view.task?.id ? task : { ...task, action: null });
     const next = { protocol: PROTOCOL, connected: view.connected, source: view.source,
       busy: view.busy, activityKnown: view.activityKnown, tasks,
       slide: view.slide ?? null, showRealWork: view.showRealWork,

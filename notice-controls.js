@@ -2,20 +2,32 @@
 export function createNoticeControls(container, { current, refresh, feedback }) {
   const doc = container.ownerDocument;
   let signature = '', shown = null, actions = [], pending = false, paused = null;
+  let destroyed = false;
   const holds = new Set();
+  function syncDisabled() {
+    for (const node of container.children) node.disabled = pending || Boolean(shown?.actionBusy);
+  }
   function resume() {
     paused?.resume?.();
     paused = null;
   }
   function hold(reason, active) {
+    if (destroyed) return;
     if (active) holds.add(reason); else holds.delete(reason);
     if (!holds.size) resume();
     else if (shown && !paused && shown.pause?.()) paused = shown;
   }
   function render(slide, items) {
+    if (destroyed) return;
     const key = JSON.stringify([slide?.key, Boolean(slide?.skip), Boolean(slide?.dismiss), items.map(a => [a.label, a.variant])]);
-    if (signature === key && shown?.skip === slide?.skip && shown?.dismiss === slide?.dismiss && shown?.resume === slide?.resume && items.every((a, i) => a.run === actions[i]?.run)) return;
-    if (paused && (paused.key !== slide?.key || paused.resume !== slide?.resume)) resume();
+    if (signature === key && shown?.skip === slide?.skip && shown?.dismiss === slide?.dismiss
+      && shown?.resume === slide?.resume && items.every((a, i) => a.run === actions[i]?.run)) {
+      if (shown?.actionBusy !== slide?.actionBusy) { shown = slide; syncDisabled(); }
+      return;
+    }
+    // 删除获得焦点的按钮时浏览器不一定发出 focusout，不能把旧按钮的暂停带到下一片。
+    if (container.contains(doc.activeElement)) holds.delete('focus');
+    if (paused && (!holds.size || paused.key !== slide?.key || paused.resume !== slide?.resume)) resume();
     signature = key;
     shown = slide;
     actions = items;
@@ -27,20 +39,20 @@ export function createNoticeControls(container, { current, refresh, feedback }) 
       btn.textContent = label;
       btn.className = 'erii-companion__message-action';
       if (danger) btn.dataset.danger = 'true';
-      btn.disabled = pending;
+      btn.disabled = pending || Boolean(slide.actionBusy);
       btn.addEventListener('click', async event => {
         event.stopPropagation();
-        if (pending) return;
+        if (destroyed || pending || shown?.actionBusy) return;
         refresh();
-        if (!btn.isConnected || current()?.key !== slide.key) return;
+        const fresh = current();
+        if (destroyed || !btn.isConnected || fresh?.key !== slide.key || fresh.actionBusy) return;
         pending = true;
-        for (const node of container.children) node.disabled = true;
+        syncDisabled();
         try { await action(); }
-        catch (error) { feedback(error?.message || '通知已更新，请重新操作。'); }
+        catch (error) { if (!destroyed) feedback(error?.message || '通知已更新，请重新操作。'); }
         finally {
           pending = false;
-          for (const node of container.children) node.disabled = false;
-          refresh();
+          if (!destroyed) { refresh(); syncDisabled(); }
         }
       });
       container.append(btn);
@@ -50,5 +62,5 @@ export function createNoticeControls(container, { current, refresh, feedback }) 
     else if (slide.skip) button('下一条', slide.skip);
     if (holds.size && !paused && slide.pause?.()) paused = slide;
   }
-  return { hold, render, destroy() { resume(); holds.clear(); container.replaceChildren(); } };
+  return { hold, render, destroy() { destroyed = true; resume(); holds.clear(); container.replaceChildren(); } };
 }

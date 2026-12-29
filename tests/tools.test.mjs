@@ -138,3 +138,47 @@ test('尚在打开时卸载，或打开后数据库重载，均清理菜单与�
   tick();
   checkClosed();
 });
+
+test('切回前台遇到临时视口时，隐藏桌宠菜单使用有效窗口中心', async () => {
+  const { host, open, close, state, box, checkClosed } = fixture(false);
+  host.innerWidth = 400;
+  host.innerHeight = 680;
+  host.visualViewport = { width: 0, height: 1, offsetLeft: 500, offsetTop: 700 };
+  box.width = 0;
+  assert((await open()).ok);
+  assert.deepEqual(state.petRect, { x: 200, y: 340, width: 1, height: 1 });
+  close();
+  checkClosed();
+});
+
+test('根节点复用、菜单被移除或原关闭函数已失效时可以回收临时坐标和定时器', async () => {
+  for (const replace of [
+    ({ host }) => { host.document.getElementById('acu-app-v2')._vnode = {}; },
+    ({ state }) => { state.menu = null; },
+    ({ layer, state }) => {
+      layer.isUnmounted = true;
+      state.closeMenu = () => { state.menuOpen = false; throw Error('已卸载'); };
+    },
+  ]) {
+    const f = fixture();
+    assert((await f.open()).ok);
+    replace(f);
+    f.tick();
+    f.checkClosed();
+  }
+});
+
+test('等待 Vue 挂载时连续打开菜单，只请求一次且共享结果', async () => {
+  const { state, events, open, close, checkClosed } = fixture();
+  state.requestMenu = async source => {
+    events.push(source);
+    state.menuOpen = true;
+    await Promise.resolve();
+    state.menu = {};
+  };
+  const results = await Promise.all([open(), open()]);
+  assert(results.every(result => result.ok));
+  assert.deepEqual(events, ['pointer']);
+  close();
+  checkClosed();
+});

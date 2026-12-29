@@ -21,7 +21,7 @@ function normalizeSlide(slide) {
   if (!['task', 'notice', 'joke'].includes(slide?.type)) return null;
   const action = name => typeof slide[name] === 'function' ? slide[name] : null;
   return { key: text(slide.key), type: slide.type, id: text(slide.id), heading: text(slide.heading),
-    text: text(slide.text), word: text(slide.word), pause: action('pause'), resume: action('resume'),
+    text: text(slide.text), word: text(slide.word), actionBusy: slide.actionBusy === true, pause: action('pause'), resume: action('resume'),
     skip: action('skip'), dismiss: action('dismiss') };
 }
 

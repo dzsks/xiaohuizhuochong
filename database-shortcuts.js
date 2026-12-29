@@ -78,14 +78,14 @@ async function navigate(host, pageId) {
   const doc = host.document;
   const api = host.AutoCardUpdaterAPI;
   if (pageId === 'visualizer') {
-    const target = typeof api?.openVisualizer === 'function' ? api : host.AutoCardUpdaterV2API;
-    if (typeof target?.openVisualizer === 'function') {
+    // 同时安装了两套入口时，旧入口可能仍然存在但无法打开新版编辑器。
+    for (const target of new Set([api, host.AutoCardUpdaterV2API])) {
+      if (typeof target?.openVisualizer !== 'function') continue;
       try {
-        if (await target.openVisualizer() !== false) {
-          const view = readView(doc);
-          if ((!view.editor || view.editing) && view.shell?.isOpen !== false) return { ok: true, exact: true };
-        }
-      } catch { /* 保留旧版的普通数据库入口 */ }
+        if (await target.openVisualizer() === false) continue;
+        const view = readView(doc);
+        if (view.editing && view.shell?.isOpen !== false) return { ok: true, exact: true };
+      } catch { /* 尝试下一个原生入口 */ }
     }
     return await openApp(host, doc) ? inexact('未能进入表格编辑器，已打开数据库。') : missing();
   }
@@ -114,12 +114,12 @@ async function navigate(host, pageId) {
   } else {
     const buttons = view.root?.querySelectorAll?.('.acu-v2-sidebar__item, nav button, [role="tab"], nav a') || [];
     const button = [...buttons].find(node => node.dataset?.pageId === pageId || (title && node.textContent?.trim() === title));
-    if (button) {
+    if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') {
       button.click();
       await wait(host, 0);
       const current = readView(doc);
       const selected = button.getAttribute('aria-current') === 'page' || button.getAttribute('aria-selected') === 'true';
-      if (!current.editing && current.shell?.isOpen !== false && (selected || current.router?.activePageId === pageId))
+      if (current.root === view.root && !current.editing && current.shell?.isOpen !== false && (selected || current.router?.activePageId === pageId))
         return { ok: true, exact: true };
     }
   }

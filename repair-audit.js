@@ -42,7 +42,12 @@ export function auditTables(data) {
     });
 
     // sheetsOf 会过滤异常行。按原始下标检查，后续行号才不会因前面的坏行偏移。
-    const { content } = data[key];
+    // 仅提示小绘精简模板的字数偏差。原生可能重排表键或追加召回标签。
+    const { content, sourceData } = data[key];
+    const summary = name === '纪要表' && typeof sourceData?.note === 'string'
+      && sourceData.note.includes('每 3 轮合写一条纪要。') && sourceData.note.includes('600～800 字')
+      ? headers.indexOf('纪要') : -1;
+    let outside = 0, last = '';
     if (content.length === 1) report(`${table}是空表`, true);
     const ids = new Map(), bodies = new Map();
     for (let i = 1; i < content.length; i++) {
@@ -63,10 +68,15 @@ export function auditTables(data) {
         continue;
       }
       if (row.length < 2) continue;
+      if (summary > 0) {
+        const length = Array.from(String(row[summary] ?? '').replace(/\s/g, '')).length;
+        if (length < 600 || length > 800) { outside++; last = `${where}正文 ${length} 字`; }
+      }
       const body = JSON.stringify(row.slice(1));
       if (bodies.has(body)) report(`${where}与第 ${bodies.get(body)} 行除编号外内容相同，仅供核对`, true);
       else bodies.set(body, i);
     }
+    if (outside) report(`${last}${outside > 1 ? `，共 ${outside} 条超出 600～800 字范围` : '，不在 600～800 字范围内'}，仅提醒`, true);
   }
   const summary = problems ? `发现 ${problems} 处结构问题` : '未发现结构问题';
   const lines = [`本地检查了 ${keys.length} 张表、${rows} 行数据，${summary}${notes ? `，另有 ${notes} 条提示` : ''}。`];

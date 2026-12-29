@@ -118,7 +118,7 @@ test('限定表范围且省略旧行后，禁止修改省略行、其他表及�
   const entries = [cell, cell, { op: 'delete', row: 1, table: '人物' }, row, { ...cell, col: 'row_id' },
     { op: 'insert', table: '人物', data: { 姓名: '甲', '1': '旧值', 状态: '出门' } },
     { ...cell, value: null }, { ...cell, op: 'constructor' }, { ...cell, value: {} }];
-  assert.deepEqual(reviewEntries(entries, snap.data).filter(pickable).map(i => i.kind), ['delete', 'row']);
+  assert.deepEqual(reviewEntries(entries, snap.data).filter(pickable).map(i => i.kind), ['row']);
 });
 
 test('歧义表名、重名列、无效行和重复行编号均不可勾选', () => {
@@ -355,4 +355,88 @@ test('并发修改别的表时停止，恢复前识别配置变化，恢复结�
   g.api.importTableAsJson = async () => false;
   assert.ok((await g.service.undo(receipt, { force: true })).interrupted);
   assert.ok((await g.service.backup(receipt.backupId)).tables);
+});
+
+function replayFrom(api, read) {
+  api.exportTableSnapshotsAtMessages = async ([messageIndex]) => ({
+    success: true, snapshots: [{ messageIndex, data: structuredClone(read()) }],
+  });
+}
+
+test('当前槽的存档与内存行不一致时，检修、发送和写入全部暂停', async () => {
+  const { api, state, service, selected } = fixture();
+  const saved = tables();
+  replayFrom(api, () => saved);
+  saved.mate.version++;
+  saved.sheet_people.sourceData = { note: '原生恢复时可能更新模板说明' };
+  const snapshot = await service.snapshot();
+  const ticket = await selected();
+  assert.ok(await service.isCurrent(snapshot));
+  for (const [field, bad] of [['name', '另一个表'], ['content', [['row_id', '名字']]]]) {
+    const original = saved.sheet_people[field];
+    saved.sheet_people[field] = bad;
+    await assert.rejects(service.snapshot(), /同步/);
+    saved.sheet_people[field] = original;
+  }
+  saved.sheet_time.content[1][0] = '同名表另一条记录';
+  assert.equal(await service.isCurrent(snapshot), false);
+  assert.match((await service.apply(ticket)).text, /同步/);
+  assert.deepEqual(state.writes, []);
+});
+
+test('支持回放却缺失、报错或回了错误楼层时，不降级到旧版直接写入', async () => {
+  const { api, state, service } = fixture();
+  for (const replay of [() => { throw Error('未加载'); }, () => null,
+    () => ({ success: true, snapshots: [{ messageIndex: 1, data: state.data }] })]) {
+    api.exportTableSnapshotsAtMessages = replay;
+    await assert.rejects(service.snapshot(), /存档/);
+  }
+  assert.deepEqual(state.writes, []);
+});
+
+test('备份后换槽或首项写入后存档未同步，不再写下一项，也不能强制撤销到错误槽', async () => {
+  for (const afterWrite of [false, true]) {
+    const { api, state, selected, service } = fixture();
+    const saved = tables();
+    replayFrom(api, () => saved);
+    const ticket = await selected([cell, row]);
+    let backup;
+    const result = await service.apply(ticket, { onBackup: id => {
+      assert.ok(service.writing);
+      backup = id;
+      if (!afterWrite) saved.sheet_time.content[1][1] = '别的隔离槽';
+    } });
+    assert.equal(result.ok, false);
+    assert.equal(result.interrupted, afterWrite);
+    assert.match(result.text, /同步/);
+    assert.ok(await service.backup(backup));
+    assert.equal(service.writing, false);
+    assert.match((await service.undo({ ...ticket, ...result }, { force: true })).text, /同步/);
+    assert.equal(state.writes.length, afterWrite ? 1 : 0);
+  }
+});
+
+test('强制恢复确认只对应当时看到的表格，不能跨变化、刷新或来源失效复用', async () => {
+  const { state, service, selected } = fixture();
+  const ticket = await selected();
+  Object.assign(ticket, await service.apply(ticket));
+  state.data.sheet_time.content[1][1] = '第一次改动';
+  assert.ok((await service.undo(ticket, { force: true })).confirm);
+  state.data.sheet_time.content[1][1] = '第二次改动';
+  assert.ok((await service.undo(ticket, { force: true })).confirm);
+  assert.ok((await service.undo(structuredClone(ticket), { force: true })).confirm);
+  service.invalidate();
+  assert.ok((await service.undo(ticket, { force: true })).confirm);
+  assert.equal(state.writes.length, 1);
+  assert.ok((await service.undo(ticket, { force: true })).ok);
+  assert.deepEqual(state.data, tables());
+});
+
+test('WebView 拒绝访问 indexedDB 属性时桌宠仍可启动，备份仅留本次会话', async () => {
+  const backups = createBackupStore({ get indexedDB() { throw new DOMException('拒绝访问', 'SecurityError'); } });
+  assert.equal(backups.durable, false);
+  const id = await backups.put({ tables: '仅内存' });
+  assert.equal((await backups.get(id)).tables, '仅内存');
+  assert.equal(await backups.get('不存在'), null);
+  backups.close();
 });

@@ -62,7 +62,22 @@ export function createNotebook(doc, { id, actions }) {
   const tasks = el('div', undefined, 'erii-companion__tasks');
   const native = button('奶龙工具 · 一键追平 / 配置检测 / 最近召回', 'erii-nb__shortcut erii-nb__native');
   const diagnose = button('检修数据库 · 本地体检 / LLM 诊断', 'erii-nb__shortcut erii-nb__native');
-  database.append(connection, native, diagnose, shortcuts, tasks);
+  const summary = button('导入精简纪要表 · 每 3 轮更新', 'erii-nb__shortcut erii-nb__native erii-nb__summary');
+  const preview = el('div', undefined, 'erii-nb__preview');
+  preview.id = `${id}-summary-preview`; preview.hidden = true;
+  summary.setAttribute('aria-controls', preview.id);
+  summary.setAttribute('aria-expanded', 'false');
+  const options = el('div');
+  const buttons = el('div', undefined, 'erii-nb__confirm');
+  const accept = button('导入并设为全局默认', 'pet-chip pet-chip--accent');
+  const cancel = button('取消', 'pet-chip');
+  buttons.append(accept, cancel);
+  preview.append(el('strong', '只保留一张纪要表'),
+    el('p', '每 3 条有效 AI 回复合写一条 600～800 字的纪要。新聊天和跟随全局的聊天会用它。当前已有数据时只保存预设。'),
+    options, buttons);
+  const feedback = el('p', '', 'erii-nb__result');
+  feedback.setAttribute('role', 'status'); feedback.hidden = true;
+  database.append(connection, native, diagnose, summary, preview, feedback, shortcuts, tasks);
 
   const company = section('陪伴', 'erii-nb__company');
   const chips = el('div', undefined, 'erii-companion__controls');
@@ -92,6 +107,45 @@ export function createNotebook(doc, { id, actions }) {
   listen(close, 'click', () => actions.close());
   listen(diagnose, 'click', () => actions.diagnose());
   listen(native, 'click', () => actions.native());
+  let installing = false, shown = null;
+  const choices = {};
+  function option(key, label, checked) {
+    const control = el('input'); control.type = 'checkbox'; control.checked = checked;
+    const row = el('label'); row.append(control, el('span', label)); options.append(row);
+    choices[key] = control;
+  }
+  function cancelPreview() {
+    preview.hidden = true; summary.setAttribute('aria-expanded', 'false');
+    options.replaceChildren(); shown = null; delete choices.short; delete choices.auto; delete choices.here;
+  }
+  function status(text, warning = false) {
+    feedback.textContent = text; feedback.hidden = !text; feedback.dataset.warning = String(warning);
+    actions.layout?.();
+  }
+  listen(summary, 'click', () => {
+    if (installing || summary.disabled) return;
+    if (!preview.hidden) { cancelPreview(); actions.layout?.(); return; }
+    shown = actions.previewSummary();
+    if (!shown.api) { status('请先启用奶龙数据库，等待加载完成再导入。', true); return; }
+    if (shown.scope && shown.hasMessages) option('here', '当前聊天也立即使用（会替换独立的空表模板）。', false);
+    if (shown.minLength > 0) option('short', `让短回复也能触发更新（全局阈值从 ${shown.minLength} 调为 0，影响其他模板）。`, false);
+    if (shown.auto === false) option('auto', '同时开启奶龙全局自动填表，可能产生模型费用。', false);
+    preview.hidden = false; summary.setAttribute('aria-expanded', 'true'); status('');
+    cancel.focus({ preventScroll: true });
+    preview.scrollIntoView?.({ block: 'nearest' });
+  });
+  listen(cancel, 'click', () => { cancelPreview(); summary.focus({ preventScroll: true }); actions.layout?.(); });
+  listen(accept, 'click', async () => {
+    if (installing || !shown || accept.disabled || preview.hidden) return;
+    const snapshot = shown;
+    const selected = { here: Boolean(choices.here?.checked), short: Boolean(choices.short?.checked), auto: Boolean(choices.auto?.checked) };
+    installing = true; summary.disabled = true; cancelPreview(); status('正在导入并核对奶龙模板…');
+    try {
+      const result = await actions.installSummary(snapshot, selected);
+      status(result.message, !result.ok);
+    } catch { status('导入未能核实。请先到奶龙的模板管理查看当前默认模板。', true); }
+    finally { installing = false; summary.disabled = accept.disabled; }
+  });
   listen(shortcuts, 'click', event => { const control = event.target.closest?.('button[data-page]'); if (control && !control.disabled) actions.shortcut(control.dataset.page); });
   listen(chips, 'click', event => { const control = event.target.closest?.('button[data-action]'); if (control && !control.disabled) actions.leisure(control.dataset.action); });
   listen(flower, 'click', () => actions.gift());
@@ -104,7 +158,7 @@ export function createNotebook(doc, { id, actions }) {
 
   let lastTasks = '', lastHistory = '';
   return {
-    root, grip, head, close, flower, story,
+    root, grip, head, close, flower, story, cancelPreview,
     setCharacter(character, avatarUrl) {
       root.dataset.character = character.id;
       root.setAttribute('aria-label', character.notebookTitle);
@@ -131,6 +185,10 @@ export function createNotebook(doc, { id, actions }) {
         meters[key].meter.dataset.low = String(value < 30);
       }
       connection.textContent = view.connection;
+      accept.disabled = Boolean(view.busy || view.repairBusy);
+      summary.disabled = installing || accept.disabled;
+      summary.title = accept.disabled ? '请等当前任务或检修结束再导入' : '从奶龙原版模板精简，纪要正文 600～800 字';
+      if (accept.disabled && shown) cancelPreview();
       const taskKey = JSON.stringify(view.tasks.map(task => [task.id, task.kind, task.feature, task.detail, task.busy, task.code, task.hint]).concat([view.connected, view.busy]));
       if (taskKey !== lastTasks) {
         lastTasks = taskKey; tasks.replaceChildren();

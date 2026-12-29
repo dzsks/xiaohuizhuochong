@@ -131,3 +131,30 @@ test('兼容只有 V2 入口或只有侧边栏的宿主', async () => {
   delete host.AutoCardUpdaterV2API;
   assert.equal((await go('api')).ok, false);
 });
+
+test('旧编辑器入口失效时改用 V2，编辑器未挂载时不会误报已打开', async () => {
+  const { host, editor, root, go } = fixture();
+  host.AutoCardUpdaterV2API = { openVisualizer: host.AutoCardUpdaterAPI.openVisualizer };
+  host.AutoCardUpdaterAPI.openVisualizer = () => false;
+  assert.equal((await go('visualizer')).exact, true);
+  assert.equal(editor.isActive, true);
+  delete root.__vue_app__;
+  delete host.AutoCardUpdaterV2API;
+  host.AutoCardUpdaterAPI.openVisualizer = () => true;
+  assert.equal((await go('visualizer')).exact, false);
+});
+
+test('侧栏降级导航不触发已禁用的栏目', async () => {
+  const { root, go } = fixture();
+  delete root.__vue_app__;
+  let clicked = false;
+  const button = {
+    dataset: { pageId: 'api' },
+    getAttribute: name => name === 'aria-disabled' ? 'true' : null,
+    click() { clicked = true; },
+  };
+  root.querySelector = () => button;
+  root.querySelectorAll = () => [button];
+  assert.equal((await go('api')).exact, false);
+  assert.equal(clicked, false);
+});
