@@ -930,3 +930,29 @@ body[data-erii-replace-database-pet] .acu-notice-bubble { visibility: hidden !im
   .erii-companion__breath { animation: none !important; }
   .erii-companion *, .erii-chat, .erii-chat *, .erii-life, .erii-life *, .erii-house, .erii-house *, .erii-mall, .erii-mall *, .pet-sheet { animation: none !important; transition: none !important; }
 }
+
+/* 奶龙原生菜单挂载在 body，保持其移动端遮罩和操作层顺序。 */
+body[data-erii-native-menu] .acu-desk-pet-menu__backdrop { z-index: 9462 !important; }
+body[data-erii-native-menu] .acu-desk-pet-menu { z-index: 9463 !important; }
+.erii-companion .erii-nb__native {
+  width: 100%; min-height: 36px; margin: 0 0 6px; padding: 8px; font-size: 12px !important;
+  background: var(--pet-soft) !important; color: var(--pet-accent-ink) !important;
+}
+.erii-companion__fallback {
+  display: grid; place-items: center; position: absolute; inset: 12%; border-radius: 50%;
+  color: var(--pet-accent-ink); background: var(--pet-card); border: 2px solid var(--pet-accent);
+  box-shadow: 0 3px 10px var(--pet-shadow); font: 600 clamp(10px, calc(var(--erii-size) * .16), 17px)/1.2 var(--pet-hand);
+}
+.erii-companion[data-flipped="true"] .erii-companion__sprite { scale: -1 1; }
+.erii-bubble__actions { flex-wrap: wrap; }
+.erii-bubble__extra { display: contents; }
+.erii-bubble__extra [data-danger="true"] { color: var(--pet-bad) !important; }
+.erii-bubble__extra button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.erii-companion__message-text { max-height: min(26dvh, 180px); }
+.erii-chat .erii-repair__scope { max-height: min(28dvh, 210px); overflow-y: auto; }
+.erii-chat .erii-repair__scope select { max-width: 100%; min-width: 0; }
+.erii-chat .erii-repair__scope button { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+.erii-chat .erii-repair__diagnose { color: white !important; background: var(--pet-accent-ink) !important; }
+.erii-repair__report { flex: 1 0 100%; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; padding: 4px 0; }
+.erii-repair__item details, .erii-repair__item button { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.erii-repair__item summary { cursor: pointer; color: var(--pet-accent-ink); }

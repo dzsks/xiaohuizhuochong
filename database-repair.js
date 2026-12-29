@@ -1,141 +1,248 @@
-// 检修模式的写入：只调用数据库公开的 AutoCardUpdaterAPI，只执行用户勾选并确认的条目。
-// 写之前先整份导出表格做备份；撤销就是把备份原样导回去（数据库会把它当作一次新的保存）。
-// 剧情推进预设只做“切换”：数据库的导入预设接口会顺带把当前聊天切到 LLM 召回模式，
-// 公开接口又没有删除预设或改回模式的方法，写了就撤销不了，所以不做。
-import { digestTables, executionOrder, locateRow, clip } from './repair.js';
+// 只通过奶龙的公开接口操作。异步读取、等待备份或确认时，聊天和隔离槽都可能切换。
+import { digestTables, executionOrder, locateRow, clip, sheetsOf, recentFloors } from './repair.js';
+import { openDatabasePage } from './database-shortcuts.js';
 
 const NEEDED = ['exportTableAsJson', 'importTableAsJson', 'updateCell', 'updateRow', 'insertRow', 'deleteRow'];
+const SWITCHED = '聊天、楼层、隔离槽或数据库已变化，请在当前数据上重新检修。';
+const CHANGED = '表格在诊断或确认期间发生了变化，请重新检修。';
+const ZERO = '零层分支仅支持只读诊断，普通表格接口无法安全写入该分支。';
+const UNKNOWN = '暂时无法确认数据库模式或数据来源，请等聊天加载完成，或更新奶龙数据库再试。';
+const done = text => ({ ok: true, text });
+const failed = text => ({ ok: false, text });
+const copy = data => JSON.parse(JSON.stringify(data || {}));
 
 export function createRepairService(host, { backups, busy = () => false }) {
   const api = () => host.AutoCardUpdaterAPI;
   let revision = 0, writing = false;
-  function chatKey() {
-    try {
-      const context = host.SillyTavern?.getContext?.();
-      return String(context?.getCurrentChatId?.() ?? context?.chatId ?? '');
-    } catch { return ''; }
-  }
   const available = () => NEEDED.every(name => typeof api()?.[name] === 'function');
-  const tables = () => JSON.parse(JSON.stringify(api().exportTableAsJson() || {}));
-  function snapshot() {
-    const database = api();
-    let presets = [];
-    let current = '';
-    try { presets = (database.getPlotPresetNames?.() || []).map(String); } catch { /* 预设读不到时只是不能切换 */ }
-    try { current = String(database.getCurrentPlotPreset?.() ?? ''); } catch { /* 同上 */ }
-    return { data: tables(), presets, current, chatKey: chatKey(), revision, database };
+  function chatKey() {
+    const ctx = host.SillyTavern?.getContext?.();
+    return String(ctx?.getCurrentChatId?.() ?? ctx?.chatId ?? '');
   }
-  const isCurrent = captured => Boolean(captured?.chatKey) && captured.chatKey === chatKey() && captured.revision === revision && captured.database === api();
-  function guard(captured) {
-    if (!isCurrent(captured) || captured.database !== api()) return '聊天或数据库已切换，这次操作已停止。请切回原聊天后重新确认。';
-    if (busy()) return '数据库正在处理任务，等它忙完再操作。';
+  function source() {
+    const ctx = api()?.getTableHistoryContext?.();
+    if (!ctx || ctx.version !== 1 || ctx.chatId == null || ctx.chatId === '' || String(ctx.chatId) !== chatKey() || typeof ctx.isolationKey !== 'string') return '';
+    return JSON.stringify([ctx.chatId, ctx.characterId, ctx.groupId, ctx.isolationKey]);
+  }
+  function frame(floors = 0) {
+    const chat = host.SillyTavern?.getContext?.()?.chat || [];
+    const evidence = floors > 0 ? recentFloors(chat, floors).map(floor => [floor, chat[floor.index]?.swipe_id ?? 0]) : [];
+    return JSON.stringify([chat.length, chat.at(-1)?.swipe_id ?? 0, chat.at(-1)?.send_date ?? null,
+      evidence.length ? digestTables(evidence) : '']);
+  }
+  function guard(c) {
+    if (!c?.scope || !c.frame) return '缺少来源标记，旧版修改单仅供查看和下载备份，请重新检修。';
+    if (c.database !== api() || c.revision !== revision || c.chatKey !== chatKey() || c.scope !== source() || c.frame !== frame(c.floors)) return SWITCHED;
+    if (busy() || api().isTableFillInProgress?.()) return '数据库正在处理任务或等待填表，请稍后再试。';
     return '';
   }
-  async function exclusive(run) {
-    if (writing) return { ok: false, text: '已有一次检修写入或撤销正在进行，请等它结束。' };
-    writing = true;
-    try { return await run(); } finally { writing = false; }
+  async function mode(db) {
+    if (db.zeroLayer == null) return null;
+    const r = await db.zeroLayer.getSnapshot?.({ version: 1 });
+    if (r?.ok === false && r.error?.code === 'mode-disabled') return null;
+    if (!r?.ok || !r.value?.snapshotToken) throw new Error(UNKNOWN);
+    return r.value;
   }
-  const done = text => ({ ok: true, text });
-  const failed = text => ({ ok: false, text });
-  async function applyOne(database, item) {
-    if (item.kind === 'preset') {
-      if (typeof database.getCurrentPlotPreset !== 'function' || typeof database.switchPlotPreset !== 'function')
-        return failed('这个版本的数据库无法核对并切换预设，没有改。');
-      if (typeof item.before !== 'string' || String(database.getCurrentPlotPreset() ?? '') !== item.before)
-        return failed('确认前剧情推进预设已经变了，请重新生成修改单。');
-      return await database.switchPlotPreset(item.after) ? done('已切换') : failed('数据库没有切换成功。');
+  async function check(c) {
+    const block = guard(c);
+    if (block) return block;
+    const current = await mode(c.database);
+    return guard(c) || (current?.snapshotToken !== c.zero?.snapshotToken ? (current ? ZERO : SWITCHED) : '');
+  }
+  async function snapshot({ floors = 0, sheetKey = '' } = {}) {
+    if (!available()) throw new Error('未检测到奶龙数据库。');
+    const c = { database: api(), chatKey: chatKey(), scope: source(), revision, frame: frame(), sheetKey, presets: [], current: '' };
+    if (!c.scope) throw new Error(UNKNOWN);
+    const blocked = guard(c);
+    if (blocked) throw new Error(blocked);
+    c.zero = await mode(c.database);
+    const afterMode = guard(c);
+    if (afterMode) throw new Error(afterMode);
+    let all;
+    if (c.zero) {
+      const query = { version: 1, snapshotToken: c.zero.snapshotToken };
+      const layer = c.database.zeroLayer;
+      const table = await layer.readTable(query);
+      if (!table?.ok || !table.value?.tableData || table.value.snapshotToken !== query.snapshotToken) throw new Error(UNKNOWN);
+      all = copy(table.value.tableData);
+      c.branchChat = [];
+      if (floors > 0) {
+        const page = await layer.readHistory({ ...query, direction: 'older', limit: Math.ceil(floors / 2) });
+        if (!page?.ok || page.value?.snapshotToken !== query.snapshotToken) throw new Error(UNKNOWN);
+        c.branchChat = page.value.items.filter(x => !x.diagnostic).flatMap(x => [{ mes: x.input, is_user: true }, { mes: x.body, is_user: false }]);
+      }
+      if (await check(c) || guard(c)) throw new Error(SWITCHED);
+    } else {
+      c.floors = Math.min(10, Math.max(0, Math.trunc(floors) || 0));
+      c.frame = frame(c.floors);
+      all = copy(c.database.exportTableAsJson());
+      try {
+        c.presets = (c.database.getPlotPresetNames?.() || []).map(String);
+        c.current = String(c.database.getCurrentPlotPreset?.() ?? '');
+      } catch { c.presets = []; }
     }
-    if (item.kind === 'refill') {
-      if (typeof database.manualUpdate !== 'function') return failed('这个版本的数据库没有提供重新填表的接口。');
-      return await database.manualUpdate() === false ? failed('数据库没有完成这次填表，可以在数据库里查看原因。') : done('数据库已重新填表');
-    }
-    const data = tables();
+    if (sheetKey && !sheetsOf(all).some(sheet => sheet.key === sheetKey)) throw new Error('所选表已失效，请重新选择。');
+    c.data = sheetKey ? { [sheetKey]: all[sheetKey] } : all;
+    c.digest = digestTables(all);
+    c.historyKey = JSON.stringify([c.scope, c.zero?.sessionId, c.zero?.branchId, sheetKey, floors]);
+    return c;
+  }
+  async function isCurrent(c) {
+    try { return !(await check(c)) && !guard(c) && (Boolean(c.zero) || c.digest === digestTables(c.database.exportTableAsJson())); }
+    catch { return false; }
+  }
+  async function exclusive(run) {
+    if (writing) return failed('已有一次检修操作正在进行，请等它结束。');
+    writing = true;
+    try { return await run(); }
+    catch (error) { return failed(clip(error?.message || '检修失败，请核对当前表格。', 180)); }
+    finally { writing = false; }
+  }
+  const capture = t => ({ database: api(), chatKey: t.chatKey, scope: t.scope, frame: t.frame, floors: t.floors, revision });
+  async function backup(ticket, c, character, onBackup) {
+    const block = await check(c) || guard(c);
+    if (block) throw new Error(block);
+    const data = copy(c.database.exportTableAsJson());
+    if (ticket.beforeDigest !== digestTables(data)) throw new Error(CHANGED);
+    const id = await backups.put({ chatKey: c.chatKey, scope: c.scope, frame: c.frame, character, tables: JSON.stringify(data) });
+    if (!id) throw new Error('备份失败，没有写入。');
+    onBackup?.(id);
+    return id;
+  }
+  async function applyOne(db, data, item) {
     const sheet = data[item.sheetKey];
-    if (!sheet || String(sheet.name) !== item.table) return failed('这张表已经找不到了。');
+    const matches = sheetsOf(data).filter(s => s.name === item.table);
+    if (matches.length !== 1 || matches[0].key !== item.sheetKey || String(sheet.name) !== item.table) return failed('无法唯一定位表格。');
+    if (data[item.sheetKey].content.length !== matches[0].rows.length + 1) return failed('表中有异常行，已跳过。');
+    const headers = matches[0].headers;
+    const changes = item.kind === 'cell' ? [item] : item.changes || item.values || [];
+    if (changes.some(x => headers.indexOf(x.column) < 1 || headers.indexOf(x.column) !== headers.lastIndexOf(x.column))) return failed('表头发生变化或存在重名列。');
+    const patch = Object.fromEntries(changes.map(x => [x.column, x.after]));
+    let index = locateRow(data, item.sheetKey, item.rowId);
     if (item.kind === 'insert') {
-      const index = await database.insertRow(item.table, Object.fromEntries(item.values.map(value => [value.column, value.after])));
-      return Number(index) > 0 ? done(`已加在第 ${index} 行`) : failed('数据库没有接受这一行。');
+      index = Number(await db.insertRow(item.table, patch));
+      if (!(index > 0)) return failed('数据库没有接受这一行。');
+    } else {
+      if (index < 1) return failed('行号缺失或重复，无法定位。');
+      if (item.kind === 'delete') {
+        if (JSON.stringify([headers, sheet.content[index]]) !== item.beforeRow) return failed('这一行已经变化，没有删除。');
+        if (!await db.deleteRow(item.table, index)) return failed('数据库拒绝了删除，请检查行锁。');
+      } else {
+        const moved = changes.find(x => String(sheet.content[index][headers.indexOf(x.column)] ?? '') !== x.before);
+        if (moved) return failed(`「${moved.column}」的原值已经变化。`);
+        // 奶龙会把纯数字列名当作列序号，必须传实际索引。
+        const ok = item.kind === 'cell'
+          ? await db.updateCell(item.table, index, headers.indexOf(item.column), item.after)
+          : await db.updateRow(item.table, index, patch);
+        if (!ok) return failed('数据库拒绝了写入，请检查列锁或行锁。');
+      }
     }
-    const index = locateRow(data, item.sheetKey, item.rowId);
-    if (index < 0) return failed('这一行已经不在了，没有改。');
-    const headers = sheet.content[0];
-    const now = column => String(sheet.content[index][headers.indexOf(column)] ?? '');
-    if (item.kind === 'delete') {
-      if (!item.beforeRow) return failed('这张旧修改单没有保存完整的删行原值，请重新生成修改单。');
-      if (JSON.stringify([headers.map(cell => String(cell ?? '')), sheet.content[index]]) !== item.beforeRow)
-        return failed('确认前这一行或表头已经变了，没有删除。请重新生成修改单。');
-      return await database.deleteRow(item.table, index) ? done('已删除') : failed('数据库拒绝了删除（这一行可能被锁定）。');
+    return { ok: true, index };
+  }
+  function verify(before, after, item, index) {
+    // 在私有副本上重放唯一获准的变化。并发写入其他表时不把外部变化当作自己的结果。
+    const rows = after?.[item.sheetKey]?.content;
+    if (!Array.isArray(rows)) return false;
+    const expected = before[item.sheetKey].content;
+    if (item.kind === 'delete') expected.splice(index, 1);
+    else {
+      const changes = item.kind === 'cell' ? [item] : item.changes || item.values;
+      if (item.kind === 'insert') {
+        const id = rows[index]?.[0];
+        if (id == null || locateRow(after, item.sheetKey, String(id)) !== index) return false;
+        expected.splice(index, 0, [id, ...expected[0].slice(1).map(() => '')]);
+      }
+      if (!rows[index] || !expected[index]) return false;
+      for (const x of changes) {
+        const col = rows[0].findIndex(h => String(h) === x.column);
+        if (col < 1 || String(rows[index][col] ?? '') !== x.after) return false;
+        expected[index][col] = rows[index][col];
+      }
     }
-    if (item.kind === 'cell') {
-      if (now(item.column) !== item.before) return failed(`确认前这一格已经变了（现在是「${clip(now(item.column), 40)}」），没有改。`);
-      return await database.updateCell(item.table, index, item.column, item.after) ? done('已写入') : failed('数据库拒绝了写入（可能被锁定）。');
-    }
-    if (item.kind === 'row') {
-      const moved = item.changes.find(change => now(change.column) !== change.before);
-      if (moved) return failed(`确认前「${moved.column}」已经变了，没有改。`);
-      return await database.updateRow(item.table, index, Object.fromEntries(item.changes.map(change => [change.column, change.after])))
-        ? done('已写入') : failed('数据库拒绝了写入（可能被锁定）。');
-    }
-    return failed('看不懂这一条，没有改。');
+    return digestTables(before) === digestTables(after);
   }
   async function apply(ticket, { character = '', onBackup } = {}) {
-    if (!available()) return { ok: false, text: '没有检测到数据库，没有写入。' };
-    const captured = { chatKey: ticket.chatKey, revision, database: api() };
-    let blocked = guard(captured);
-    if (blocked) return failed(blocked);
     const items = executionOrder(ticket.items);
-    if (!items.length) return { ok: false, text: '还没有勾选要改的地方。' };
-    const database = api();
-    let presetBefore = '';
-    try { presetBefore = String(database.getCurrentPlotPreset?.() ?? ''); } catch { /* 只影响撤销时切回预设 */ }
-    let backupId = '';
-    try { backupId = await backups.put({ chatKey: captured.chatKey, character, tables: JSON.stringify(database.exportTableAsJson() || {}), presetBefore }); }
-    catch { backupId = ''; }
-    if (!backupId) return { ok: false, text: '备份没有成功，为了安全没有写入。' };
-    // 先把备份编号交给调用方存好：万一写到一半页面被关掉，之后仍能找到备份撤销或下载。
-    onBackup?.(backupId);
+    if (!items.length) return failed('还没有勾选要修改的表格项。');
+    const c = capture(ticket);
+    const backupId = await backup(ticket, c, character, onBackup);
     const results = [];
+    let blocked = '', digest = ticket.beforeDigest, uncertain = false;
     for (const item of items) {
-      // 每次等待结束和下一条写入前重新检查；强制撤销也不能绕过归属与忙状态。
-      blocked ||= guard(captured);
       let outcome;
-      try { outcome = blocked ? failed(blocked) : await applyOne(database, item); } catch (error) { outcome = failed(`出错了：${clip(error?.message || error, 120)}`); }
+      try {
+        blocked ||= await check(c) || guard(c);
+        const data = !blocked && copy(c.database.exportTableAsJson());
+        if (!blocked && digestTables(data) !== digest) blocked = CHANGED;
+        if (blocked) outcome = failed(blocked);
+        else {
+          uncertain = true;
+          const result = await applyOne(c.database, data, item);
+          blocked = await check(c) || guard(c);
+          if (blocked) outcome = failed(blocked);
+          else {
+            const after = c.database.exportTableAsJson();
+            const next = digestTables(after);
+            if (result.ok && verify(data, after, item, result.index)) {
+              outcome = done('已写入并核对');
+              digest = next;
+              uncertain = false;
+            } else if (!result.ok && next === digest) {
+              outcome = result;
+              uncertain = false;
+            } else {
+              blocked = '写入后的值与预期不符，已暂停。请打开表格核对或恢复备份。';
+              outcome = failed(blocked);
+            }
+          }
+        }
+      } catch (error) { blocked = clip(error?.message || '写入异常，已暂停。', 140); outcome = failed(blocked); }
       results.push({ id: item.id, ...outcome });
     }
     const written = results.filter(result => result.ok).length;
-    let digest = '';
-    try { if (isCurrent(captured) && database === api()) digest = digestTables(database.exportTableAsJson()); } catch { /* 没有指纹时撤销前一律再确认 */ }
-    return { ok: written > 0, results, backupId, digest, durable: backups.durable,
-      presetChanged: results.some(result => result.ok && items.find(item => item.id === result.id)?.kind === 'preset'),
-      text: written ? `已写入 ${written} 处${written < results.length ? `，${results.length - written} 处没写进去` : ''}。${blocked}` : blocked || '一处都没有写进去。' };
+    return { ok: written > 0 && !uncertain, interrupted: uncertain, results, backupId, digest: uncertain ? '' : digest, durable: backups.durable,
+      text: `已核对 ${written}/${items.length} 处。${blocked || (written < items.length ? '请查看逐项结果。' : '')}` };
   }
   async function undo(ticket, { force = false } = {}) {
-    if (!available()) return { ok: false, text: '没有检测到数据库，没法撤销。' };
-    const captured = { chatKey: ticket.chatKey, revision, database: api() };
-    let blocked = guard(captured);
-    if (blocked) return failed(blocked);
+    const c = capture(ticket);
+    let block = await check(c);
+    if (block) return failed(block);
     const record = await backups.get(ticket.backupId);
-    blocked = guard(captured);
-    if (blocked) return failed(blocked);
-    if (!record?.tables) return { ok: false, text: '找不到这次的备份了（页面刷新过，而且浏览器没能把备份存下来）。' };
-    if (record.chatKey !== captured.chatKey) return failed('备份不属于这张修改单所在的聊天，没有恢复。');
-    if (!force && !ticket.digest) return { ok: false, confirm: true, text: '上次写入的结果没有记录完整，没法确认表格之后有没有变过。撤销会把整份表格恢复到写入前。' };
-    if (!force && digestTables(captured.database.exportTableAsJson()) !== ticket.digest)
-      return { ok: false, confirm: true, text: '写入之后表格又有变化（可能是数据库自己填了表）。撤销会把这些变化一起退回到写入前。' };
-    blocked = guard(captured);
-    if (blocked) return failed(blocked);
-    if (!await captured.database.importTableAsJson(record.tables)) return { ok: false, text: '数据库没有接受恢复，表格没有变化。可以下载备份，在数据库里手动导入。' };
-    let tail = '';
-    if (ticket.presetChanged) {
-      blocked = guard(captured);
-      try { tail = blocked ? `，预设未恢复：${blocked.replace(/。$/, '')}` : await captured.database.switchPlotPreset?.(record.presetBefore ?? '') ? '，剧情推进预设也切回去了' : '，但剧情推进预设没能切回去'; }
-      catch { tail = '，但剧情推进预设没能切回去'; }
-    }
-    return { ok: true, text: `已恢复到写入前的表格${tail}。` };
+    block = await check(c) || guard(c);
+    if (block) return failed(block);
+    if (!record?.tables || record.scope !== c.scope || record.frame !== c.frame || record.chatKey !== c.chatKey ||
+        digestTables(JSON.parse(record.tables)) !== ticket.beforeDigest) return failed('备份缺失或与修改单来源不符，没有恢复。');
+    if (!force && (!ticket.digest || digestTables(c.database.exportTableAsJson()) !== ticket.digest))
+      return { ok: false, confirm: true, text: '结果未能核实或表格又有变化。撤销会将当前整份表格恢复到写入前，之后的改动也会丢失。' };
+    const unknown = () => ({ ...failed('恢复结果尚未核实，请先在奶龙确认表格和聊天来源，备份仍可下载。'), interrupted: true });
+    try {
+      if (!await c.database.importTableAsJson(record.tables)) return unknown();
+      block = await check(c) || guard(c);
+      if (block || digestTables(c.database.exportTableAsJson()) !== ticket.beforeDigest) return unknown();
+    } catch { return unknown(); }
+    return done('已恢复并核对写入前的表格。');
   }
-  return { available, snapshot, isCurrent, invalidate: () => { revision++; },
+  async function openNative(ticket, item, options = {}) {
+    if (!['preset', 'refill'].includes(item?.kind) || item.problem || !ticket.items.includes(item)) return failed('建议已失效。');
+    const c = capture(ticket);
+    await backup(ticket, c, options.character, options.onBackup);
+    const block = await check(c) || guard(c);
+    if (block) return failed(block);
+    if (digestTables(c.database.exportTableAsJson()) !== ticket.beforeDigest) return failed(CHANGED);
+    const preset = item.kind === 'preset';
+    if (preset && (!c.database.getPlotPresetNames?.().includes(item.after) || String(c.database.getCurrentPlotPreset?.() ?? '') !== item.before))
+      return failed('剧情预设已变化，请重新检修。');
+    const result = await openDatabasePage(host, preset ? 'plot' : 'form-fill');
+    if (!result.exact) return failed(result.reason || '请在奶龙中打开对应页面。');
+    const target = host.document.getElementById(preset ? 'plot-preset-panel' : 'form-fill-manual-panel');
+    target?.scrollIntoView?.({ block: 'start' });
+    return done('表格已备份。请在奶龙页面核对并确认，桌宠没有执行切换或重填。');
+  }
+  return { available, snapshot, isCurrent,
+    source() { try { return source(); } catch { return ''; } },
+    invalidate: () => { revision++; },
     apply: (ticket, options) => exclusive(() => apply(ticket, options)),
     undo: (ticket, options) => exclusive(() => undo(ticket, options)),
+    openNative: (ticket, item, options) => exclusive(() => openNative(ticket, item, options)),
     chatKey, backup: id => backups.get(id), get durable() { return backups.durable; } };
 }

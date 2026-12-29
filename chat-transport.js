@@ -1,6 +1,7 @@
 import {splitReasoning} from './chat-history.js';
 // Version authority: official 1.14.0–1.19.0 openai.js and the installed 1.17.0 source.
 // Each request owns its AbortSignal. No global generation/stop events or setting edits.
+const REPAIR_TEMPERATURE = 0.2;
 export const CHAT_DEFAULTS = { mode: 'current', url: '', model: '', nickname: '', relationship: '恋人', maxTokens: 768, rememberKey: false, replyStyle: 'natural', memory: '' };
 
 export function normalizeChatConfig(value = {}, defaults = {}) {
@@ -56,12 +57,15 @@ async function fetchHostJSON(host, context, url, body, signal) {
   if (typeof context.getRequestHeaders !== 'function') throw new Error('酒馆连接接口尚未就绪，请刷新后再试。');
   const response = await host.fetch(url, { method: 'POST', headers: context.getRequestHeaders(), body: JSON.stringify(body), signal, cache: 'no-store' });
   let data;
-  try { data = await response.json(); } catch { throw new Error(`接口没有返回有效数据（${response.status}），请检查地址是否正确。`); }
+  try { data = await response.json(); } catch {
+    signal?.throwIfAborted();
+    throw new Error(`接口没有返回有效数据（${response.status}），请检查地址是否正确。`);
+  }
+  signal?.throwIfAborted();
   if (!response.ok || data?.error) {
     const detail = typeof data?.error === 'string' ? data.error : data?.error?.message;
     throw new Error(detail || `连接失败（${response.status}），请检查地址、模型、密钥或额度。`);
   }
-  signal?.throwIfAborted();
   return data;
 }
 
@@ -85,12 +89,14 @@ export async function requestModelList(host, context, config, { signal, apiKey =
   return models;
 }
 
-export async function requestChat(host, context, config, messages, { signal, apiKey = '', loadModule, includeReasoning = false } = {}) {
+export async function requestChat(host, context, config, messages, { signal, apiKey = '', loadModule, includeReasoning = false, repair = false } = {}) {
   signal?.throwIfAborted();
   if (context.eriiPreviewMode === 'live' && config.mode !== 'custom')
     throw new Error('独立预览页无法读取酒馆当前 API，请在连接设置中选择“单独配置 API”。安装到酒馆后可使用当前连接。');
   const load = loadModule || (path => import(new URL(path, host.document.baseURI).href));
   const fetchJSON = (url, body) => fetchHostJSON(host, context, url, body, signal);
+  // 酒馆原生请求构造器可能原地合并系统消息，只交给它本次的文字消息副本。
+  messages = messages.map(message => ({ ...message }));
   let data;
   if (config.mode === 'custom') {
     if (!config.model) throw new Error('请先在连接设置里填写模型名称。');
@@ -98,15 +104,18 @@ export async function requestChat(host, context, config, messages, { signal, api
       chat_completion_source: 'custom', custom_url: apiBase(config.url), model: config.model,
       // Always override the host's CUSTOM secret, including keyless local endpoints.
       custom_include_headers: JSON.stringify({ Authorization: apiKey ? `Bearer ${apiKey}` : '' }),
-      messages, max_tokens: config.maxTokens, temperature: 0.8, top_p: 1, stream: false,
+      messages, max_tokens: config.maxTokens, temperature: repair ? REPAIR_TEMPERATURE : 0.8, top_p: 1, stream: false,
     });
   } else if (!context.mainApi || context.mainApi === 'openai') {
     const native = await load('scripts/openai.js');
+    signal?.throwIfAborted();
     const settings = context.chatCompletionSettings || native.oai_settings;
     if (!settings) throw new Error('请先在酒馆中配置一个聊天补全连接。');
     if (typeof native.createGenerationParameters === 'function') {
       const own = { ...settings, openai_max_tokens: config.maxTokens, stream_openai: false, n: 1,
         function_calling: false, enable_web_search: false, request_images: false };
+      // 只调整本次参数副本。固定温度或不支持温度的模型仍由酒馆决定最终请求。
+      if (repair && (own.temp_openai == null || own.temp_openai > REPAIR_TEMPERATURE)) own.temp_openai = REPAIR_TEMPERATURE;
       const model = native.getChatCompletionModel(own);
       const { generate_data } = await native.createGenerationParameters(own, model, 'quiet', messages);
       signal?.throwIfAborted();
@@ -117,14 +126,17 @@ export async function requestChat(host, context, config, messages, { signal, api
     } else throw new Error('当前酒馆缺少聊天接口，可以使用单独配置 API。');
   } else if (context.mainApi === 'textgenerationwebui') {
     const [core, native] = await Promise.all([load('script.js'), load('scripts/textgen-settings.js')]);
+    signal?.throwIfAborted();
     const prompt = core.createRawPrompt(messages, context.mainApi, false, false, '', '');
     const body = await native.getTextGenGenerationData(prompt, config.maxTokens, false, false, null, 'quiet');
-    body.stream = false;
-    data = await fetchJSON(core.getGenerateUrl(context.mainApi), body);
+    data = await fetchJSON(core.getGenerateUrl(context.mainApi), { ...body, stream: false });
   } else throw new Error(`当前连接类型 ${context.mainApi} 暂不支持独立聊天，请使用聊天补全、文本补全或单独配置 API。`);
   signal?.throwIfAborted();
   const result = responseMessage(data);
-  if (!result.content && !(includeReasoning && result.reasoning)) throw new Error('接口没有返回正文，请提高回复长度后重试。');
+  if (repair && (data?.choices?.[0]?.finish_reason === 'length' || data?.stop_reason === 'max_tokens'
+    || data?.candidates?.[0]?.finishReason === 'MAX_TOKENS' || result.content.length > 16000))
+    throw new Error('检修回复过长，未生成修改单。请缩小检修范围或调整回复长度后重试。');
+  if (!result.content && (repair || !(includeReasoning && result.reasoning))) throw new Error('接口没有返回正文，请提高回复长度后重试。');
   result.content=result.content.slice(0,16000);
   return includeReasoning ? result : result.content;
 }

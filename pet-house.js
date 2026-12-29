@@ -203,6 +203,7 @@ export function createPetHouse(host, { characters, currentId, care, portraits, a
     if (destroyed) return;
     actions.onOpen?.();
     focusId = id; view = 'profile'; diary.hidden = true; profile.hidden = false;
+    if (!root.isConnected) doc.body.append(root);
     root.hidden = false; root.classList.remove('is-leaving');
     sheet.layout(); render(); syncAurora();
     host.clearInterval(ticker); ticker = host.setInterval(render, 1000);

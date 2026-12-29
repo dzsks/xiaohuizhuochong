@@ -121,7 +121,8 @@ export function createMallWindow(host, {model, skins, character, characters = [c
     if (destroyed) return;
     who=characters.find(item=>item.id===id && skins.list(item.id).some(entry=>entry.id!==DEFAULT_SKIN)) || characters.find(item=>skins.list(item.id).some(entry=>entry.id!==DEFAULT_SKIN)) || character;
     phraseInput.value='';
-    onOpen?.(); root.hidden = false; say(''); scroll.scrollTop = 0; render(); sheet.layout(); close.focus({preventScroll:true}); onChange?.();
+    onOpen?.(); if (!root.isConnected) doc.body.append(root);
+    root.hidden = false; say(''); scroll.scrollTop = 0; render(); sheet.layout(); close.focus({preventScroll:true}); onChange?.();
   }
   function hide(focus = true) {
     if (destroyed || root.hidden) return;

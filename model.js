@@ -3,29 +3,52 @@ export const COMFORT_RELEASE_MS = 12000;
 const KINDS = new Set(['info', 'success', 'warning', 'error']);
 const text = value => typeof value === 'string' ? value.slice(0, 600) : '';
 
+function diagnostic(item) {
+  const hint = item.hint;
+  return { code: text(item.code), hint: hint ? { summary: text(hint.summary),
+    steps: Array.isArray(hint.steps) ? hint.steps.map(text).filter(Boolean) : [] } : null };
+}
+
+function normalizeAction(action) {
+  return typeof action?.run === 'function' ? {
+    label: text(action.label) || '停止',
+    variant: action.variant === 'danger' ? 'danger' : 'default',
+    run: action.run,
+  } : null;
+}
+
+function normalizeSlide(slide) {
+  if (!['task', 'notice', 'joke'].includes(slide?.type)) return null;
+  const action = name => typeof slide[name] === 'function' ? slide[name] : null;
+  return { key: text(slide.key), type: slide.type, id: text(slide.id), heading: text(slide.heading),
+    text: text(slide.text), word: text(slide.word), pause: action('pause'), resume: action('resume'),
+    skip: action('skip'), dismiss: action('dismiss') };
+}
+
 export function normalizeSnapshot(value) {
   if (!value || value.protocol !== PROTOCOL || !Array.isArray(value.tasks) || !Array.isArray(value.notices)) return null;
   return {
+    slide: value.silent ? null : normalizeSlide(value.slide),
+    showRealWork: typeof value.showRealWork === 'boolean' ? value.showRealWork : undefined,
+    nativePose: text(value.nativePose), nativeFlipped: value.nativeFlipped === true, nativeMotion: value.nativeMotion !== false,
     protocol: PROTOCOL, connected: value.connected === true, busy: value.busy === true,
     silent: value.silent === true, activityKnown: value.activityKnown !== false, version: Number(value.version) || 0,
     activeTaskId: value.activeTaskId === undefined ? text(value.tasks.find(task => task.busy)?.id) : text(value.activeTaskId),
     tasks: value.tasks.slice(0, 100).map(item => ({ id: text(item.id), feature: text(item.feature),
       detail: typeof item.detail === 'string' ? item.detail : '', kind: KINDS.has(item.kind) ? item.kind : 'info', busy: item.busy === true,
       dismissible: item.dismissible === true,
-      action: item.action && typeof item.action.run === 'function' ? {
-        label: text(item.action.label || '停止'),
-        variant: item.action.variant === 'danger' ? 'danger' : 'default',
-        run: item.action.run,
-      } : null })),
+      ...diagnostic(item), action: normalizeAction(item.action) })),
     notices: value.notices.slice(0, 20).map(item => ({ id: text(item.id), title: text(item.title),
-      text: text(item.text), kind: KINDS.has(item.kind) ? item.kind : 'info', createdAt: Number(item.createdAt) || 0 })),
+      text: text(item.text), kind: KINDS.has(item.kind) ? item.kind : 'info', createdAt: Number(item.createdAt) || 0,
+      ...diagnostic(item), actions: Array.isArray(item.actions) ? item.actions.map(normalizeAction).filter(Boolean) : [] })),
   };
 }
 
 export class CompanionModel {
   constructor(now = () => Date.now()) {
     this.now = now;
-    this.snapshot = { connected: false, busy: false, silent: false, tasks: [], notices: [] };
+    this.snapshot = { connected: false, busy: false, silent: false, tasks: [], notices: [],
+      slide: null, nativePose: '', nativeFlipped: false, nativeMotion: true };
     this.seen = new Set();
     this.history = [];
     this.reaction = null;
@@ -50,7 +73,9 @@ export class CompanionModel {
     for (const notice of next.notices) {
       if (!notice.id || this.seen.has(notice.id)) continue;
       this.seen.add(notice.id);
-      this.history.unshift(notice);
+      // 旧提示仅作记录，不能保留已失效的操作及其数据库引用。
+      const { actions, ...record } = notice;
+      this.history.unshift(record);
       this.history = this.history.slice(0, 20);
       if (['error', 'warning', 'success'].includes(notice.kind)) this.resetInteraction();
       if (notice.kind === 'error' || notice.kind === 'warning') this.reaction = { pose: 'error', until: this.now() + 5000, source: 'database' };

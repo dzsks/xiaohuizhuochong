@@ -45,6 +45,11 @@ export function createNotebook(doc, { id, actions }) {
   const database = section('数据库', 'erii-nb__database');
   const connection = el('p', '等待数据库数据接口', 'erii-companion__connection');
   const shortcuts = el('div', undefined, 'erii-nb__shortcuts');
+  function addHint(card, record) {
+    if (record.code) card.append(el('strong', record.code));
+    if (record.hint?.summary) card.append(el('p', record.hint.summary));
+    for (const step of record.hint?.steps || []) card.append(el('p', '· ' + step));
+  }
   const shortcutButtons = [];
   for (const page of DATABASE_PAGES) {
     const primary = page.id === 'dashboard';
@@ -55,7 +60,9 @@ export function createNotebook(doc, { id, actions }) {
     shortcuts.append(control); shortcutButtons.push(control);
   }
   const tasks = el('div', undefined, 'erii-companion__tasks');
-  database.append(connection, shortcuts, tasks);
+  const native = button('奶龙工具 · 一键追平 / 配置检测 / 最近召回', 'erii-nb__shortcut erii-nb__native');
+  const diagnose = button('检修数据库 · 本地体检 / LLM 诊断', 'erii-nb__shortcut erii-nb__native');
+  database.append(connection, native, diagnose, shortcuts, tasks);
 
   const company = section('陪伴', 'erii-nb__company');
   const chips = el('div', undefined, 'erii-companion__controls');
@@ -83,6 +90,8 @@ export function createNotebook(doc, { id, actions }) {
   const listeners = [];
   const listen = (target, type, callback) => { target.addEventListener(type, callback); listeners.push(() => target.removeEventListener(type, callback)); };
   listen(close, 'click', () => actions.close());
+  listen(diagnose, 'click', () => actions.diagnose());
+  listen(native, 'click', () => actions.native());
   listen(shortcuts, 'click', event => { const control = event.target.closest?.('button[data-page]'); if (control && !control.disabled) actions.shortcut(control.dataset.page); });
   listen(chips, 'click', event => { const control = event.target.closest?.('button[data-action]'); if (control && !control.disabled) actions.leisure(control.dataset.action); });
   listen(flower, 'click', () => actions.gift());
@@ -122,24 +131,25 @@ export function createNotebook(doc, { id, actions }) {
         meters[key].meter.dataset.low = String(value < 30);
       }
       connection.textContent = view.connection;
-      const taskKey = JSON.stringify(view.tasks.map(task => [task.id, task.kind, task.feature, task.detail, task.busy]).concat([view.connected, view.busy]));
+      const taskKey = JSON.stringify(view.tasks.map(task => [task.id, task.kind, task.feature, task.detail, task.busy, task.code, task.hint]).concat([view.connected, view.busy]));
       if (taskKey !== lastTasks) {
         lastTasks = taskKey; tasks.replaceChildren();
         if (!view.tasks.length) tasks.append(el('p', view.connected ? view.busy ? '任务已经开始，进度将随数据库提示同步。' : '等待下一条数据库任务提示。' : '尚未收到任务数据。', 'erii-nb__empty'));
         for (const task of view.tasks) {
           const card = el('article', undefined, 'erii-companion__task'); card.dataset.kind = task.kind;
           card.append(el('strong', task.feature || '数据库任务'), el('p', task.detail || (task.busy ? '处理中…' : '等待处理')));
+          addHint(card, task);
           tasks.append(card);
         }
       }
-      const historyKey = JSON.stringify(view.history.map(record => record.id));
+      const historyKey = JSON.stringify(view.history.map(record => [record.id, record.text, record.code, record.hint]));
       if (historyKey !== lastHistory) {
         lastHistory = historyKey; history.replaceChildren();
         if (!view.history.length) history.append(el('p', '新通知会记在这里。', 'erii-nb__empty'));
         for (const record of view.history.slice(0, 6)) {
           const card = el('article', undefined, 'erii-companion__record'); card.dataset.kind = record.kind;
           if (record.title) card.append(el('strong', record.title));
-          card.append(el('p', record.text)); history.append(card);
+          card.append(el('p', record.text)); addHint(card, record); history.append(card);
         }
       }
       const blocked = view.busy || !view.enabled;

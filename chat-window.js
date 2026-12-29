@@ -13,7 +13,7 @@ function keepHistory(list, max, tickets = false) {
   return Array.isArray(list) ? list.filter(m => ['user', 'assistant'].includes(m?.role) && typeof m.content === 'string').slice(-max)
     .map(m => {
       const ticket = tickets ? settleTicket(m.ticket) : null;
-      return {...normalizeMessage(m), ...(ticket ? {ticket} : {})};
+      return {...normalizeMessage(m), ...(tickets && typeof m.repairKey === 'string' ? { repairKey: m.repairKey } : {}), ...(ticket ? {ticket} : {})};
     }) : [];
 }
 export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getContext, saved = {}, persist, onState, onOpen, onReply, onStopTask, onOpenDatabase, returnFocus,
@@ -123,7 +123,16 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   const scopeLead = node('span'); const scopeTail = node('span');
   const floorsSelect = node('select', undefined, 'erii-repair__floors'); floorsSelect.setAttribute('aria-label', '检修时附上最近几层正文');
   for (let count = 0; count <= 10; count++) { const option = node('option', String(count)); option.value = String(count); floorsSelect.append(option); }
-  scope.append(scopeLead, floorsSelect, scopeTail);
+  const tableSelect = node('select');
+  tableSelect.setAttribute('aria-label', '检修表格范围');
+  const audit = button('本地体检');
+  audit.title = '只检查表结构，不调用模型';
+  const diagnose = button('LLM 诊断', 'erii-repair__diagnose');
+  diagnose.title = '使用聊天连接诊断表格并生成待确认的修改单';
+  const report = node('div', '', 'erii-repair__report');
+  report.hidden = true;
+  report.setAttribute('role', 'status');
+  scope.append(tableSelect, scopeLead, floorsSelect, scopeTail, audit, diagnose, report);
   const environment = node('p', '', 'erii-chat__environment');
   const previewMode = getContext().eriiPreviewMode;
   environment.hidden = !previewMode;
@@ -167,8 +176,20 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   const custom = node('div', undefined, 'erii-chat__custom');
   const customField = (title, type) => { const control = field(title, type); custom.append(control.parentElement); return control; };
   const url = customField('API 地址', 'url'); url.placeholder = 'https://你的接口/v1';
+  let keyEndpoint = endpoint(config);
+  function syncKeyEndpoint() {
+    const next = endpoint({ url: url.value });
+    if (next === keyEndpoint) return;
+    keyEndpoint = next;
+    key.value = '';
+    if (next === endpoint(config)) key.value = apiKey;
+    else if (remember.checked && next) {
+      try { key.value = keyStore().getItem(keyScope({ url: next })) || ''; } catch { /* 更换地址后默认留空 */ }
+    }
+  }
   const key = customField('API 密钥', 'password'); key.autocomplete = 'off'; key.spellcheck = false;
   const fetchModels = button('获取模型列表', 'erii-chat__fetch-models');
+  custom.append(node('small', '检修与聊天共用此连接。可填酒馆服务器能访问的本地 OpenAI 兼容地址，例如 http://127.0.0.1:11434/v1。无鉴权时密钥留空。'));
   custom.append(fetchModels);
   const modelStatus = node('small', '', 'erii-chat__model-status'); modelStatus.setAttribute('role', 'status'); custom.append(modelStatus);
   const models = customField('可用模型', 'select'); models.parentElement.hidden = true;
@@ -226,7 +247,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   function syncControls() {
     const pending = Boolean(operation);
     const listing = Boolean(modelOperation);
-    send.disabled = pending || listing; test.disabled = pending || listing; apply.disabled = pending || listing;
+    send.disabled = pending || listing || ticketBusy; test.disabled = pending || listing; apply.disabled = pending || listing;
     fetchModels.disabled = pending;
     fetchModels.textContent = listing ? '取消获取' : '获取模型列表';
     root.dataset.loadingModels = String(listing);
@@ -257,6 +278,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     const repairing = view === 'repair';
     for (const tab of [chatTab, repairTab]) { tab.setAttribute('aria-pressed', String(tab.dataset.mode === view)); tab.disabled = pending || ticketBusy; }
     if (repairing && !repair?.available()) send.disabled = true;
+    for (const control of [tableSelect, floorsSelect, diagnose, audit]) control.disabled = send.disabled;
+    diagnose.textContent = pending && operation.repairing ? '诊断中…' : 'LLM 诊断';
     input.placeholder = repairing ? '说说哪里不对，或者直接说「帮我检查一下」…' : `和${name}说句话…`;
     tip.textContent = tipText();
     notify();
@@ -268,11 +291,18 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     scope.hidden = view !== 'repair' || !repair;
     if (scope.hidden) return;
     const info = repair.scope();
-    floorsSelect.hidden = !info.available; scopeTail.hidden = !info.available;
+    for (const control of [tableSelect, floorsSelect, scopeTail, audit, diagnose]) control.hidden = !info.available;
+    report.hidden = true;
     if (!info.available) { scopeLead.textContent = '没有检测到数据库。启用龙血玄黄·数据库后再来检修。'; return; }
-    scopeLead.textContent = `${character.pronoun}能看到：全部表格（${info.tables} 张）· 最近`;
+    const selected = tableSelect.value;
+    tableSelect.replaceChildren();
+    for (const { key, name } of [{ key: '', name: `全部表格（${info.tables.length}）` }, ...info.tables]) {
+      const option = node('option', name); option.value = key; tableSelect.append(option);
+    }
+    tableSelect.value = info.tables.some(s => s.key === selected) ? selected : '';
+    scopeLead.textContent = '最近';
     floorsSelect.value = String(info.floors);
-    scopeTail.textContent = `层正文 · 错误 ${info.errors} 条`;
+    scopeTail.textContent = `层正文 · 报错 ${info.errors} 条`;
   }
   function setMode(next) {
     if (next === view || (next === 'repair' && !repair) || operation || ticketBusy) return;
@@ -282,7 +312,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   }
   function fillSettings() {
     resetModels();
-    mode.value = config.mode; url.value = config.url; model.value = config.model; key.value = apiKey;
+    keyEndpoint = endpoint(config); mode.value = config.mode; url.value = config.url; model.value = config.model; key.value = apiKey;
     remember.checked = config.rememberKey; nickname.value = config.nickname;
     relationship.value = config.relationship; length.value = String(config.maxTokens);
     replyStyle.value = config.replyStyle; memory.value = config.memory;
@@ -290,6 +320,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
   }
   function commitSettings() {
     if (operation || modelOperation) return false;
+    syncKeyEndpoint();
+    if (url.value.trim().length > 1000) { say('API 地址过长，请缩短后再保存。', 'error'); return false; }
     config = normalizeChatConfig({ mode: mode.value, url: url.value, model: model.value,
       nickname: nickname.value, relationship: relationship.value, maxTokens: length.value, rememberKey: remember.checked,
       replyStyle: replyStyle.value, memory: memory.value }, persona);
@@ -325,7 +357,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (!shown.length) {
       const welcome = node('div', undefined, 'erii-chat__welcome');
       const illustration = node('img'); illustration.src = welcomeUrl() || avatar.src; illustration.alt = '';
-      const words = repairing ? [`${name}来帮你检修数据库`, '说说哪里不对，或者直接说「帮我检查一下」。要改什么都会先列成修改单，等你勾选确认。'] : character.chatWelcome;
+      const words = repairing ? [`${name}来帮你检修数据库`, '说说哪里不对，或者直接说「帮我检查一下」。本地体检不调用模型。LLM 诊断会将所选表、勾选的正文范围和报错交给当前连接，改动等你勾选确认。'] : character.chatWelcome;
       welcome.append(illustration, node('span', words[0]), node('p', words[1]));
       const starters = node('div', undefined, 'erii-chat__starters');
       const choices = repairing ? [['帮我检查一下', '帮我检查一下表格，有没有和正文对不上的地方。'], ['刚才报错了', '刚才数据库报错了，帮我看看是怎么回事。'],
@@ -477,6 +509,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     const controller = new host.AbortController();
     let timedOut = false;
     const request = { controller, timer: host.setTimeout(() => { timedOut = true; controller.abort(); }, 30000) };
+    syncKeyEndpoint();
     const secret = key.value.trim();
     modelOperation = request; modelStatus.textContent = '正在获取模型…'; syncControls();
     try {
@@ -502,23 +535,42 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     say(message); renderHistory(); syncControls();
   }
   async function run(isTest = false, candidate = null, kind = 'send') {
-    if (operation || modelOperation || destroyed) return;
+    if (operation || modelOperation || ticketBusy || destroyed) return;
     const ctx = getContext();
     const snapshot = { ...config }; const secret = apiKey;
     const id = ++serial; const controller = new host.AbortController();
     const repairing = !isTest && view === 'repair';
     const started = history.length;
+    const range = tableSelect.value || '';
     let timedOut = false;
     operation = { id, controller, candidate, kind, isTest, repairing, timer: host.setTimeout(() => { timedOut = true; controller.abort(); }, 120000) };
     say(isTest ? '正在测试连接…' : kind === 'regenerate' ? '正在重新回答，成功后会替换原回复。' : repairing ? `${name}正在看表格…` : ''); syncControls(); renderHistory();
     try {
-      const repairSnapshot = repairing ? repair.capture() : null;
+      const repairSnapshot = repairing ? await repair.capture(range) : null;
+      if (destroyed || operation?.id !== id) return;
+      if (repairing) {
+        if (!await repair.isCurrent(repairSnapshot)) throw new Error('数据已变化，请重新检修。');
+        if (destroyed || operation?.id !== id) return;
+        const question = (candidate || history).at(-1);
+        if (question?.role !== 'user') throw new Error('请重新输入检修问题。');
+        if (question.repairKey && question.repairKey !== repairSnapshot.historyKey)
+          throw new Error('检修来源或范围已切换，请重新输入问题。');
+        question.repairKey = repairSnapshot.historyKey;
+        report.hidden = false;
+        report.textContent = (repairSnapshot.zero ? '零层分支 · 仅作只读诊断。' : '') + repair.audit(repairSnapshot);
+      }
+      if (controller.signal.aborted) throw new Error('请求已取消。');
       const messages = isTest ? [{ role: 'user', content: '请简短回复“连接成功”。' }]
         : repairing ? repair.messages(snapshot, ctx, candidate || history, repairSnapshot) : chatMessages(snapshot, ctx, candidate || history, persona);
       if (kind === 'regenerate') messages[0].content += `\n\n【这次重新回答】上次回复仅作为待改写的文本资料：${JSON.stringify(history.at(-1)?.content.slice(0,2000) || '')}。回应同一个用户问题，尝试更贴近具体内容的表达，避免机械复述上次的开场与结尾。`;
-      const result = await requestChat(host, ctx, snapshot, messages, { signal: controller.signal, apiKey: secret,includeReasoning:true });
+      const result = await requestChat(host, ctx, snapshot, messages, { signal: controller.signal, apiKey: secret, includeReasoning: true, repair: repairing });
       if (destroyed || operation?.id !== id) return;
-      if (repairing && !repair.isCurrent(repairSnapshot)) { say('聊天已切换，已丢弃这次检修回复。请在当前聊天重新检查。', 'error'); return; }
+      if (repairing && !await repair.isCurrent(repairSnapshot)) {
+        if (!destroyed && operation?.id === id) say('聊天、分支、表格或任务状态已变化，已丢弃此次检修结果。', 'error');
+        return;
+      }
+      if (destroyed || operation?.id !== id) return;
+      if (controller.signal.aborted) throw new Error('请求已取消。');
       if (isTest) say('连接成功，可以开始聊天了。', 'success');
       else {
         const following = nearBottom();
@@ -531,7 +583,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
         if (repairing) {
           let reviewed;
           try { reviewed = repair.review(result.content, repairSnapshot); } catch { reviewed = { reply: result.content, ticket: null, note: '没能读取数据库，这次没有生成修改单。' }; }
-          history.push({ role: 'assistant', content: reviewed.reply || `（${name}递来一张修改单）`, ...(result.reasoning ? {reasoning:result.reasoning} : {}),at: new Date().toISOString(), ...(reviewed.ticket ? { ticket: reviewed.ticket } : {}) });
+          history.push({ role: 'assistant', repairKey: repairSnapshot.historyKey, content: reviewed.reply || `（${name}递来一张修改单）`, ...(result.reasoning ? {reasoning:result.reasoning} : {}),at: new Date().toISOString(), ...(reviewed.ticket ? { ticket: reviewed.ticket } : {}) });
           note = reviewed.note || '';
         } else history.push({ role: 'assistant', ...result, at:new Date().toISOString() });
         if (kind === 'edit') { editingIndex = null; input.value = draftBeforeEdit; draftBeforeEdit = ''; resizeInput(); }
@@ -554,6 +606,8 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (reply) setMode('chat');
     databaseBusy = Boolean(repair?.busy());
     onOpen?.();
+    if (frame && !frame.root.isConnected) doc.body.append(frame.root);
+    if (!frame && !root.isConnected) doc.body.append(root);
     if(frame){frame.root.append(root);frame.root.hidden=false;frame.root.classList.remove('is-leaving');}
     root.hidden = false; root.classList.remove('is-leaving'); avatar.src = avatarUrl() || avatar.src; settingsVisible(false); renderScope();syncControls();layout();
     renderHistory(!resume || resume.follow);if(resume && !resume.follow){log.scrollTop=resume.top;syncLatest();}opened=true;reading=null;
@@ -572,6 +626,18 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (!ticket || !repair || ticketBusy) return;
     const action = control.dataset.action;
     if (action === 'ticket-download') { downloadBackup(ticket); return; }
+    if (action === 'ticket-native-download') { downloadBackup({ backupId: ticket.nativeBackupId }); return; }
+    if (action === 'ticket-native' && ticket.state === 'open') {
+      const item = ticket.items.find(entry => entry.id === control.dataset.item);
+      ticketBusy = true; syncControls(); renderHistory();
+      try {
+        const result = await repair.openNative(ticket, item, { onBackup: id => { ticket.nativeBackupId = id; save(); } });
+        ticket.note = result.text;
+        if (!destroyed && result.ok) hide();
+      } catch (error) { ticket.note = safeChatError(error); }
+      finally { ticketBusy = false; if (!destroyed) { save(); syncControls(); renderHistory(); } }
+      return;
+    }
     if (action === 'ticket-all' && ticket.state === 'open') {
       const valid = ticket.items.filter(pickable); const all = valid.every(item => item.picked);
       for (const item of valid) item.picked = !all;
@@ -585,7 +651,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       catch (error) { result = { ok: false, text: safeChatError(error) }; }
       ticketBusy = false;
       if (result.results) ticket.results = result.results;
-      if (result.ok) Object.assign(ticket, { state: 'applied', backupId: result.backupId, digest: result.digest, presetChanged: result.presetChanged,
+      if (result.ok || result.interrupted) Object.assign(ticket, { state: result.interrupted ? 'interrupted' : 'applied', backupId: result.backupId, digest: result.digest,
         durable: result.durable, note: result.text, appliedAt: Date.now() });
       else Object.assign(ticket, { state: 'open', note: result.text, ...(result.backupId ? { backupId: result.backupId } : {}) });
       if (destroyed) return;
@@ -600,6 +666,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       try { result = await repair.undo(ticket, action === 'ticket-undo-force'); } catch (error) { result = { ok: false, text: safeChatError(error) }; }
       ticketBusy = false;
       if (result.ok) Object.assign(ticket, { state: 'undone', undoConfirm: '', note: result.text });
+      else if (result.interrupted) Object.assign(ticket, { state: 'interrupted', digest: '', undoConfirm: '', note: result.text });
       else Object.assign(ticket, { state: previous, undoConfirm: result.confirm ? result.text : '', ...(result.confirm ? {} : { note: result.text }) });
       if (destroyed) return;
       save(); renderHistory(); syncControls(); say(result.text, result.ok ? 'success' : result.confirm ? '' : 'error');
@@ -669,18 +736,39 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     if (card) syncTicketActions(card, ticket, { dbBusy: databaseBusy, pending: Boolean(operation) || ticketBusy });
   });
   listen(modeBar, 'click', event => { const tab = event.target.closest?.('button[data-mode]'); if (tab) setMode(tab.dataset.mode); });
+  listen(tableSelect, 'change', () => { report.hidden = true; });
+  listen(audit, 'click', async () => {
+    if (ticketBusy || operation || modelOperation) return;
+    ticketBusy = true; syncControls();
+    try {
+      const snapshot = await repair.capture(tableSelect.value || '');
+      if (destroyed || !await repair.isCurrent(snapshot)) throw new Error('数据已变化，请重新检查。');
+      report.textContent = (snapshot.zero ? '零层分支 · 仅作只读诊断。' : '') + repair.audit(snapshot);
+      report.hidden = false; say('本地体检完成，没有调用模型。');
+    } catch (error) { if (!destroyed) say(safeChatError(error), 'error'); }
+    finally { ticketBusy = false; if (!destroyed) syncControls(); }
+  });
+  listen(diagnose, 'click', () => {
+    if (view !== 'repair' || send.disabled || operation || ticketBusy) return;
+    if (!settingsPanel.hidden) { say('请先保存连接设置并返回聊天。'); return; }
+    if (!input.value.trim()) input.value = '检查所选表格的结构和数据，对照已附正文、规则与报错，列出有依据的差异并生成最小修改单。';
+    submitMessage();
+  });
   listen(floorsSelect, 'change', () => { repair?.setFloors(Number(floorsSelect.value)); renderScope(); });
   listen(settingsButton, 'click', () => settingsVisible(settingsPanel.hidden));
   listen(mode, 'change', () => { resetModels(); custom.hidden = mode.value !== 'custom'; });
-  listen(url, 'input', resetModels); listen(key, 'input', resetModels);
+  listen(url, 'input', () => { syncKeyEndpoint(); resetModels(); });
+  listen(url, 'change', syncKeyEndpoint);
+  listen(key, 'input', () => { keyEndpoint = endpoint({ url: url.value }); resetModels(); });
   listen(fetchModels, 'click', loadModels);
   listen(models, 'change', () => { if (models.value) model.value = models.value; });
   listen(model, 'input', () => { models.value = model.value; });
   listen(apply, 'click', () => { if (commitSettings()) say('连接设置已保存。', 'success'); });
   listen(settingsPanel, 'submit', event => { event.preventDefault(); if (commitSettings()) say('连接设置已保存。', 'success'); });
-  listen(test, 'click', () => { if (!operation && !modelOperation) { commitSettings(); run(true); } });
-  listen(composer, 'submit', event => {
-    event.preventDefault(); if (operation || modelOperation) return;
+  listen(test, 'click', () => { if (!operation && !modelOperation && commitSettings()) run(true); });
+  listen(composer, 'submit', event => { event.preventDefault(); submitMessage(); });
+  function submitMessage() {
+    if (operation || modelOperation || ticketBusy || send.disabled) return;
     const text = input.value.trim(); if (!text) return;
     const message = { role:'user', content:text.slice(0,4000), at:new Date().toISOString() };
     confirmClear = false; clear.textContent = '清空记录';
@@ -691,7 +779,7 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
       history.push(message); input.value = ''; resizeInput(); flushDraft(); renderHistory(true); run();
     }
     onUserMessage?.(view);
-  });
+  }
   listen(input, 'keydown', event => {
     if (host.innerWidth >= 640 && event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault(); if (!operation) composer.requestSubmit?.();
@@ -754,12 +842,12 @@ export function createChatWindow(host, { character, avatarUrl, welcomeUrl, getCo
     cover(){flushDraft();rememberReading();settingsVisible(false);resetConfirmations();root.hidden=true;if(frame)root.remove();notify();},
     sessionKey:()=>apiKey,
     setConversations(items,nextTitle){title=nextTitle;if(doc.activeElement!==titleInput)titleInput.value=title;conversationSelect.replaceChildren();for(const item of items){const option=node('option',item.title);option.value=item.id;conversationSelect.append(option);}conversationSelect.value=conversationId;root.setAttribute('aria-label',`和${fullName}聊天 · ${title}`);if(frame && !root.hidden)frame.root.setAttribute('aria-label',`和${fullName}聊天 · ${title}`);},
-    contextChanged() { if (operation?.repairing) stopRequest('已切换聊天，检修请求已停止。请在当前聊天重新检查。'); },
-    get view() { return view; }, get visible() { return !root.hidden && (!frame || !frame.root.hidden); }, get busy() { return Boolean(operation); },
+    contextChanged() { if (!root.hidden) renderScope(); if (operation?.repairing) stopRequest('已切换聊天，检修请求已停止。请在当前聊天重新检查。'); },
+    get view() { return view; }, get visible() { return !root.hidden && (!frame || !frame.root.hidden); }, get busy() { return Boolean(operation) || ticketBusy; },
     setTask(task) {
       // 数据库忙闲变化时重画检修记录，让修改单的“应用”按钮跟着可用或停用。
       const busyNow = Boolean(repair?.busy());
-      if (busyNow !== databaseBusy) { databaseBusy = busyNow; if (!root.hidden && view === 'repair' && !operation) renderHistory(); }
+      if (busyNow !== databaseBusy) { databaseBusy = busyNow; if (!root.hidden && view === 'repair' && !operation) { renderScope(); renderHistory(); syncControls(); } }
       taskBar.hidden = !task;
       if (!task) return;
       taskText.textContent = task.text; taskBar.dataset.kind = task.kind || '';

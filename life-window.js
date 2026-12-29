@@ -194,6 +194,7 @@ export function createLifeWindow(host, {model, skins, characters, currentId, art
   function open(person = currentId(), tab = '') {
     if (destroyed) return;
     onOpen?.(); who = person; if (panels[tab]) selected = tab;
+    if (!root.isConnected) doc.body.append(root);
     root.hidden = false; root.classList.remove('is-leaving'); select(selected); sceneKey = ''; menuKey = ''; closetKey = ''; render(); sheet.layout(); close.focus({preventScroll:true}); onChange?.();
   }
   function hide() {

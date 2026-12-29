@@ -3,7 +3,7 @@ import { PROTOCOL } from './model.js';
 const clean = value => typeof value === 'string' ? value.slice(0, 600) : '';
 const tone = value => ['info', 'success', 'warning', 'error'].includes(value) ? value : 'info';
 
-// Read the existing renderer's props. Never invoke its handlers or alter its data.
+// 读取现有渲染树。观察期间不触发动作，也不修改数据库状态。
 export function findComponent(root, name) {
   const queue = [root];
   const seen = new Set();
@@ -22,50 +22,233 @@ export function findComponent(root, name) {
   return null;
 }
 
-export function readDatabaseView(doc) {
+// Vue 的 setupState 可能直接保存值，也可能保存尚未解包的 ref。
+const unref = item => item && typeof item === 'object' && 'value' in item ? item.value : item;
+function readFrame(doc, host) {
+  const api = host?.AutoCardUpdaterAPI;
   const root = doc.getElementById('acu-app-v2');
-  const tree = root?._vnode;
-  if (!tree) return { connected: false, source: root ? 'unsupported-view' : 'waiting', busy: false, activityKnown: false, task: null, notice: null };
-  const layer = findComponent(tree, 'DeskPetLayer');
-  if (!layer?.subTree) return { connected: false, source: 'unsupported-view', busy: false, activityKnown: false, task: null, notice: null };
-  const pet = findComponent(layer.subTree, 'DeskPet');
-  const bubble = findComponent(layer.subTree, 'NoticeBubble');
-  const petBusy = pet?.props?.busy;
+  const layer = root?._vnode && findComponent(root._vnode, 'DeskPetLayer');
+  const pet = layer?.subTree && findComponent(layer.subTree, 'DeskPet');
+  const bubble = layer?.subTree && findComponent(layer.subTree, 'NoticeBubble');
   const props = bubble?.props;
-  if (!props || !('slide' in props) || !('task' in props)) return { connected: false, source: 'unsupported-view', busy: false, activityKnown: false, task: null, notice: null };
-  const current = props.task;
-  const task = current && typeof current.id === 'string' ? {
-    id: clean(current.id), feature: clean(current.feature), detail: typeof current.detail === 'string' ? current.detail : '',
-    kind: tone(current.kind), busy: current.busy === true, dismissible: current.dismissible === true, action: current.action && typeof current.action.run === 'function' ? { label: clean(current.action.label || '停止'), variant: current.action.variant === 'danger' ? 'danger' : 'default', run: current.action.run } : null,
-  } : null;
-  const incoming = props.slide?.type === 'notice' ? props.slide.notice : null;
-  const notice = incoming && typeof incoming.id === 'string' ? {
-    id: clean(incoming.id), title: clean(incoming.title), text: clean(incoming.text),
-    kind: tone(incoming.kind), createdAt: Number(incoming.createdAt) || 0,
-  } : null;
+  const { hubState, activity, carousel } = layer?.setupState || {};
+  const connected = Boolean(props && 'slide' in props && 'task' in props);
+  let silent = unref(hubState?.silent);
+  if (typeof silent !== 'boolean') {
+    try { silent = api?.features?.getAll?.()?.silentModeEnabled; } catch { /* 旧版可能没有该开关 */ }
+  }
+  let queued = false;
+  try { queued = api?.isTableFillInProgress?.() === true; } catch { /* 界面仍可用，写入前由检修服务再次核对 */ }
+  const busy = unref(activity?.busy) ?? pet?.props?.busy;
+  const live = unref(activity?.tasks);
+  // 原桌宠关掉后，任务仍在 activity 中。轮播切页时要等 Vue 的 props 追上最新任务，不能向旧按钮转发点击。
+  const slide = props?.slide;
+  const latest = unref(carousel?.slide);
+  const synced = latest === undefined || (latest?.key === slide?.key && latest?.type === slide?.type
+    && latest?.taskId === slide?.taskId && latest?.notice?.id === slide?.notice?.id);
+  const visible = connected && !silent && synced;
+  const current = visible && (!slide || slide.type === 'task') ? props.task : null;
+  const task = current && !(current.busy && busy === false) && (!slide?.taskId || slide.taskId === current.id)
+    && (!Array.isArray(live) || live.some(item => item.id === current.id && item.busy === current.busy
+      && item.action?.run === current.action?.run)) ? current : null;
+  const showRealWork = props?.showRealWork ?? unref(hubState?.showRealWork);
+  const pose = unref(pet?.setupState?.pose);
+  const motion = unref(pet?.setupState?.motion) ?? pet?.props?.appearance?.motion;
   return {
-    connected: true, source: 'database-view',
-    busy: typeof petBusy === 'boolean' ? petBusy : task?.busy === true,
-    activityKnown: typeof petBusy === 'boolean' || task?.busy === true,
-    task, notice,
+    api, bubble, carousel, connected, silent: silent === true, task,
+    slide: visible && (slide?.type !== 'task' || task) ? slide : null,
+    showRealWork: typeof showRealWork === 'boolean' ? showRealWork : undefined,
+    nativePose: typeof pose === 'string' && /^[a-z-]{1,32}$/.test(pose) ? pose : '',
+    nativeFlipped: unref(pet?.setupState?.flipped) === true, nativeMotion: motion?.enabled !== false,
+    notice: visible && slide?.type === 'notice' ? slide.notice : null,
+    source: connected ? 'database-view' : root ? 'unsupported-view' : 'waiting',
+    busy: queued || busy === true || task?.busy === true || (Array.isArray(live) && live.some(item => item.busy)),
+    activityKnown: queued || typeof busy === 'boolean' || Array.isArray(live) || task?.busy === true,
+    liveIds: Array.isArray(live) ? new Set(live.map(item => item.id)) : null,
   };
 }
 
-// 奶蛋的图：读数据库桌宠组件自己用的那份图片表（运行时内存里的地址），只读、不复制进仓库。
-// 读不到（数据库没运行、关了桌宠或结构变了）返回 null，调用方退回让数据库原桌宠出来。
-export function readDeskPetImages(doc) {
+function scopeOf(host, api) {
   try {
+    const context = api?.getTableHistoryContext?.();
+    const st = context ? null : host?.SillyTavern?.getContext?.();
+    return JSON.stringify([context?.chatId ?? st?.getCurrentChatId?.() ?? st?.chatId,
+      context?.characterId, context?.groupId, context?.isolationKey]);
+  } catch { return null; }
+}
+
+// 仅在用户点击后调用原生动作。轮播切换、重载、换聊天、换隔离槽后，旧按钮不能操作新内容。
+const bindings = new WeakMap();
+const running = new WeakSet();
+function bindAction(doc, host, frame, action, index = -1) {
+  if (typeof action?.run !== 'function') return null;
+  const isTask = index < 0;
+  const id = isTask ? frame.task.id : frame.notice.id;
+  const handler = action.run;
+  const label = clean(action.label) || (isTask ? '停止' : '操作');
+  const variant = action.variant === 'danger' ? 'danger' : 'default';
+  const previous = bindings.get(action);
+  const { api, bubble, slide } = frame;
+  const busy = isTask && frame.task.busy;
+  if (previous && previous.api === api && previous.bubble === bubble && previous.id === id && previous.index === index
+    && previous.slide === slide && previous.busy === busy && previous.handler === handler && previous.button.label === label && previous.button.variant === variant) return previous.button;
+  const scope = scopeOf(host, api);
+  const button = { label, variant, async run() {
+    const next = readFrame(doc, host);
+    const item = isTask ? next.task : next.notice;
+    const latest = isTask ? item?.action : item?.actions?.[index];
+    if (next.api !== api || next.bubble !== bubble || next.slide !== slide || item?.id !== id || latest !== action || latest.run !== handler
+      || scope === null || scopeOf(host, api) !== scope || (isTask && item.busy !== busy)) {
+      throw new Error('数据库提示或聊天已切换，请查看最新提示。');
+    }
+    if (running.has(doc) || bubble.props.actionBusy || unref(next.carousel?.actionBusy)) throw new Error('数据库正在处理上一项操作。');
+    running.add(doc);
+    try {
+      if (isTask && typeof next.carousel?.runTaskAction === 'function') await next.carousel.runTaskAction();
+      else if (!isTask && typeof next.carousel?.runNoticeAction === 'function') await next.carousel.runNoticeAction(latest);
+      else await latest.run();
+    } finally { running.delete(doc); }
+  } };
+  bindings.set(action, { api, bubble, slide, busy, id, index, handler, button });
+  return button;
+}
+
+// 每片只绑定一次。关闭和动作都要核对当前片，避免用户点到上一片时误关下一片。
+const slideBindings = new WeakMap();
+function bindSlide(doc, host, frame) {
+  const { api, bubble, carousel, slide, task, notice } = frame;
+  if (!slide || !['notice', 'task', 'joke'].includes(slide.type)) return null;
+  const id = clean(task?.id || notice?.id);
+  const key = clean(slide.key) || id;
+  const dismissible = task?.dismissible === true;
+  const word = clean(slide.word);
+  const real = frame.showRealWork || (notice || task)?.kind === 'error';
+  const heading = clean(unref(bubble.setupState?.heading) ?? slide.heading ?? (real ? notice?.title || task?.feature : ''));
+  const text = clean(unref(bubble.setupState?.bodyText) ?? slide.text
+    ?? (real ? notice?.text || task?.detail : word ? `正在${word}…` : ''));
+  const previous = slideBindings.get(slide);
+  if (previous && previous.api === api && previous.bubble === bubble && previous.carousel === carousel
+    && previous.key === key && previous.id === id && previous.dismissible === dismissible) {
+    const last = previous.result;
+    if (last.heading !== heading || last.text !== text || last.word !== word) previous.result = { ...last, heading, text, word };
+    return previous.result;
+  }
+  const scope = dismissible ? scopeOf(host, api) : null;
+  let paused = false;
+  function control(name) {
+    if (typeof carousel?.[name] !== 'function') return null;
+    return () => {
+      try {
+        // Vue 重绘时任务按钮可能短暂失去同步。只要原生轮播仍是我们暂停的那一片，就要归还计时器。
+        if (name === 'resume') {
+          const active = unref(carousel.slide);
+          if (!paused || (active === undefined ? bubble.props.slide : active) !== slide) return false;
+          paused = false;
+          carousel.resume();
+          return true;
+        }
+        const next = readFrame(doc, host);
+        if (next.api !== api || next.bubble !== bubble || next.carousel !== carousel || next.slide !== slide) return false;
+        if (name === 'dismissTask' && (!next.task?.dismissible || next.task.id !== id
+          || scope === null || scopeOf(host, api) !== scope)) return false;
+        if (running.has(doc) || unref(carousel.actionBusy)) return false;
+        carousel[name]();
+        paused = name === 'pause';
+        return true;
+      } catch { return false; }
+    };
+  }
+  const result = {
+    key, type: slide.type, id, heading, text, word,
+    pause: typeof carousel?.resume === 'function' ? control('pause') : null, resume: control('resume'),
+    skip: slide.type !== 'task' ? control('skip') : null,
+    dismiss: dismissible ? control('dismissTask') : null,
+  };
+  slideBindings.set(slide, { api, bubble, carousel, key, id, dismissible, result });
+  return result;
+}
+
+function diagnostic(item, bubble) {
+  const state = item.kind === 'error' ? bubble.setupState : null;
+  const hint = unref(state?.errorHint);
+  const code = clean(unref(state?.errorCodeLabel)) || clean(item.code) || clean(hint?.code);
+  return { code, hint: hint ? { summary: clean(hint.summary),
+    steps: Array.isArray(hint.steps) ? hint.steps.map(clean).filter(Boolean) : [] } : null };
+}
+
+export function readDatabaseView(doc, host = doc.defaultView) {
+  const frame = readFrame(doc, host);
+  const { connected, source, busy, activityKnown, silent, liveIds, bubble, task: current, notice: incoming } = frame;
+  const task = current && typeof current.id === 'string' ? {
+    id: clean(current.id), feature: clean(current.feature), detail: typeof current.detail === 'string' ? current.detail : '',
+    kind: tone(current.kind), busy: current.busy === true, dismissible: current.dismissible === true,
+    ...diagnostic(current, bubble), action: bindAction(doc, host, frame, current.action),
+  } : null;
+  const notice = incoming && typeof incoming.id === 'string' ? {
+    id: clean(incoming.id), title: clean(incoming.title), text: clean(incoming.text),
+    kind: tone(incoming.kind), createdAt: Number(incoming.createdAt) || 0, ...diagnostic(incoming, bubble),
+    actions: Array.isArray(incoming.actions)
+      ? incoming.actions.map((action, index) => bindAction(doc, host, frame, action, index)).filter(Boolean) : [],
+  } : null;
+  return { connected, source, busy, activityKnown, silent, liveIds, task, notice,
+    slide: bindSlide(doc, host, frame), showRealWork: frame.showRealWork,
+    nativePose: frame.nativePose, nativeFlipped: frame.nativeFlipped, nativeMotion: frame.nativeMotion };
+}
+
+// 奶蛋只使用内存中的图片。新版公开接口只给出自定义地址，null 表示继续使用内置图。
+const imageCache = new WeakMap();
+const usable = url => typeof url === 'string' && /^(data:image\/|blob:|https?:\/\/|\/(?!\/))/i.test(url);
+function mergeImages(...tables) {
+  const images = Object.create(null);
+  for (const table of tables) {
+    if (!table || typeof table !== 'object') continue;
+    for (const [key, url] of Object.entries(table)) if (usable(url)) images[key] = url;
+  }
+  return images;
+}
+
+function stableImages(previous, next) {
+  const keys = Object.keys(next);
+  return previous && Object.keys(previous).length === keys.length && keys.every(key => next[key] === previous[key]) ? previous : next;
+}
+
+export function readDeskPetImages(doc, host = doc.defaultView, { builtinOnly = false, force = false } = {}) {
+  try {
+    const api = host?.AutoCardUpdaterAPI;
     const tree = doc.getElementById('acu-app-v2')?._vnode;
     const layer = tree && findComponent(tree, 'DeskPetLayer');
+    if (!layer && !api?.deskPet) return null;
     const pet = layer?.subTree && findComponent(layer.subTree, 'DeskPet');
-    const table = pet?.setupState?.POSE_IMAGES;
-    if (!table || typeof table !== 'object') return null;
-    const images = {};
-    const usable = url => typeof url === 'string' && /^(data:image\/|blob:|https?:|\/)/.test(url);
-    for (const [name, url] of Object.entries(table)) if (usable(url)) images[name] = url;
-    // 探头图不在姿势表里，由组件按当前样式算出（peekSrc）。
-    if (usable(pet.setupState.peekSrc)) images.peek = pet.setupState.peekSrc;
-    return images.idle ? images : null;
+    const state = pet?.setupState;
+    const hub = layer?.setupState?.hubState;
+    const version = unref(hub?.snapshot)?.settingsVersion ?? pet?.props?.settingsVersion;
+    const appearance = unref(hub?.petAppearance) ?? pet?.props?.appearance;
+    let cache = imageCache.get(doc);
+    if (!cache || cache.api !== api || (!api && cache.layer !== layer)) {
+      cache = { api, layer };
+      imageCache.set(doc, cache);
+    }
+    if (state?.POSE_IMAGES || state?.BUILTIN_IMAGES) {
+      const builtin = mergeImages(state.POSE_IMAGES, state.PEEK_IMAGES, state.BUILTIN_IMAGES);
+      if (!builtin.peek && !appearance?.images?.peek && usable(unref(state.peekSrc))) builtin.peek = unref(state.peekSrc);
+      cache.builtin = stableImages(cache.builtin, builtin);
+    }
+    if (builtinOnly) return cache.builtin?.idle ? cache.builtin : null;
+    if (force || cache.version !== version || cache.appearance !== appearance || !cache.checked
+        || (version == null && Date.now() - cache.checked >= 2000)) {
+      cache.checked = Date.now();
+      cache.version = version;
+      cache.appearance = appearance;
+      try { cache.overrides = api?.deskPet?.getAppearance?.()?.images; }
+      catch { cache.overrides = undefined; }
+    }
+    const images = mergeImages(cache.builtin, appearance?.images, cache.overrides);
+    const peek = unref(state?.peekSrc);
+    // 当前可能切到了犯困或稀有探头；普通探头仍优先使用公开接口里的自选图。
+    if (usable(peek) && (!images.peek || peek !== cache.builtin?.peek)) images.peek = peek;
+    if (!images.idle) return null;
+    cache.images = stableImages(cache.images, images);
+    return cache.images;
   } catch { return null; }
 }
 
@@ -78,21 +261,28 @@ export function createDatabaseObserver(host, { now = () => Date.now(), interval 
   function sample() {
     if (destroyed) return;
     let view;
-    try { view = readDatabaseView(host.document); }
+    try { view = readDatabaseView(host.document, host); }
     catch { view = { connected: false, source: 'unsupported-view', busy: false, activityKnown: false }; }
-    if (!view.connected || !view.busy) observed.clear();
-    if (view.task) observed.set(view.task.id, { task: view.task, seenAt: now() });
-    for (const [id, record] of observed) if (now() - record.seenAt > 15000) observed.delete(id);
+    if (!view.connected || !view.busy || view.silent) observed.clear();
+    if (view.task) {
+      observed.delete(view.task.id);
+      observed.set(view.task.id, { task: view.task, seenAt: now() });
+    }
+    for (const [id, record] of observed) if ((view.liveIds && !view.liveIds.has(id)) || now() - record.seenAt > 15000) observed.delete(id);
     // Only report tasks actually observed in the database's carousel, not a made-up total.
-    const tasks = view.busy ? [...observed.values()].map(record => record.task).slice(-20) : view.task ? [view.task] : [];
+    const tasks = view.busy ? [...observed.values()].map(({ task }) => task.id === view.task?.id ? task : { ...task, action: null }).slice(-20) : view.task ? [view.task] : [];
     const next = { protocol: PROTOCOL, connected: view.connected, source: view.source,
       busy: view.busy, activityKnown: view.activityKnown, tasks,
+      slide: view.slide ?? null, showRealWork: view.showRealWork,
+      nativePose: view.nativePose || '', nativeMotion: view.nativeMotion !== false, nativeFlipped: view.nativeFlipped === true,
       activeTaskId: view.busy && view.task?.busy ? view.task.id : '',
-      notices: view.notice ? [view.notice] : [], silent: false };
+      notices: view.notice ? [view.notice] : [], silent: Boolean(view.silent) };
     const key = JSON.stringify(next);
     // JSON omits functions. A new native stop handler must still reach the UI.
-    const actionChanged = tasks.some((task, index) => task.action?.run !== snapshot.tasks[index]?.action?.run);
-    if (key === signature && !actionChanged) return;
+    const actionChanged = tasks.some((task, index) => task.action?.run !== snapshot.tasks[index]?.action?.run)
+      || view.notice?.actions.some((action, index) => action.run !== snapshot.notices[0]?.actions[index]?.run);
+    if (key === signature && !actionChanged && next.slide === snapshot.slide) return;
+    if (next.slide?.resume !== snapshot.slide?.resume) snapshot.slide?.resume?.();
     signature = key;
     snapshot = { ...next, version: snapshot.version + 1 };
     for (const listener of subscribers) {
@@ -110,7 +300,7 @@ export function createDatabaseObserver(host, { now = () => Date.now(), interval 
       try { listener(snapshot); } catch { /* isolate the companion UI */ }
       return () => subscribers.delete(listener);
     },
-    destroy() { destroyed = true; host.clearInterval(timer); subscribers.clear(); observed.clear(); },
+    destroy() { snapshot.slide?.resume?.(); destroyed = true; host.clearInterval(timer); subscribers.clear(); observed.clear(); },
   };
 }
 
