@@ -69,6 +69,9 @@ function summaryInUse(data, template) {
   const sheet = data[sheets[0]];
   const expected = Object.values(template).find(item => item.name === '纪要表');
   return sheet?.name === expected.name && sheet.sourceData?.note?.includes(expected.sourceData.note.split('\n')[0])
+    && sheet.sourceData.note.includes('chronicle_text（必填，600-800字）')
+    && sheet.sourceData.insertNode === expected.sourceData.insertNode
+    && sheet.sourceData.initNode === expected.sourceData.initNode
     && expected.content[0].every((column, i) => sheet.content?.[0]?.[i] === column)
     && ['updateFrequency', 'batchSize', 'contextDepth', 'skipFloors'].every(key =>
       sheet.updateConfig?.[key] === expected.updateConfig[key]);

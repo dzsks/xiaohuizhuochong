@@ -271,3 +271,26 @@ test('只有聊天 ID、完全没有消息时仅设置全局默认，内存仍�
   assert.ok((await f.install({ applyHere: true })).ok);
   assert.deepEqual(f.calls.map(call => call[0]), ['import', 'switch']);
 });
+
+test('当前空表首句相同但字数或新增触发仍是旧版时，同步完整的新版提示词', async () => {
+  for (const field of ['note', 'insertNode', 'initNode']) {
+    const f = fixture();
+    f.openChat();
+    const old = createSummaryTemplate();
+    const rules = old.sheet_3NoMc1wI.sourceData;
+    rules[field] = field === 'note' ? rules.note.replace('600-800字', '240-480字') : '自定义旧提示';
+    f.state.local = f.state.data = old;
+    const original = f.api.importTemplateFromData;
+    let refreshed = false;
+    f.api.importTemplateFromData = async (data, opts) => {
+      if (opts.scope !== 'chat') return original(data, opts);
+      refreshed = true;
+      f.state.local = f.state.data = data;
+      return { success: true, scope: 'chat', runtimeReady: true };
+    };
+    const result = await f.install({ applyHere: true });
+    assert.ok(result.ok, result.message);
+    assert.ok(refreshed);
+    assert.deepEqual(f.state.local, createSummaryTemplate());
+  }
+});

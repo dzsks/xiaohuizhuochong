@@ -45,7 +45,8 @@ export function auditTables(data) {
     // 仅提示小绘精简模板的字数偏差。原生可能重排表键或追加召回标签。
     const { content, sourceData } = data[key];
     const summary = name === '纪要表' && typeof sourceData?.note === 'string'
-      && sourceData.note.includes('每 3 轮合写一条纪要。') && sourceData.note.includes('600～800 字')
+      && ((sourceData.note.includes('每3轮交互结束后插入一条新记录') && sourceData.note.includes('chronicle_text（必填，600-800字）'))
+        || (sourceData.note.includes('每 3 轮合写一条纪要。') && sourceData.note.includes('600～800 字')))
       ? headers.indexOf('纪要') : -1;
     let outside = 0, last = '';
     if (content.length === 1) report(`${table}是空表`, true);

@@ -69,7 +69,9 @@ export function describeTables(data, budget = REPAIR_LIMITS.tableChars) {
   const sheets = sheetsOf(data);
   if (!sheets.length) return { text: '（数据库里还没有表格数据）', tables: 0, omitted: 0, skipped: {}, truncated: {} };
   const blocks = sheets.map(sheet => {
-    const note = sheet.note ? `\n说明：${clip(sheet.note.replace(/\s+/g, ' '), REPAIR_LIMITS.noteChars)}` : '';
+    // 单张纪要表的原版列定义和对话规范在第 160 字以后，仍受整份材料的总长度限制。
+    const chronicle = sheets.length === 1 && sheet.name === '纪要表' && sheet.note.startsWith('轮次剧情日志，');
+    const note = sheet.note ? `\n说明：${chronicle ? clip(sheet.note, 1600) : clip(sheet.note.replace(/\s+/g, ' '), REPAIR_LIMITS.noteChars)}` : '';
     const lines = data[sheet.key].content.slice(1).map((row, i) => describeRow(sheet, row, i + 1));
     const head = asData(`【${sheet.name}】共 ${lines.length} 行；列：${sheet.headers.slice(1).join('、') || '（没有列）'}${note}\n`);
     const rest = lines.length ? lines.reduce((sum, line) => sum + rowText(line).length + 1, -1) : '（空表）'.length;
